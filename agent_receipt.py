@@ -50,6 +50,15 @@ def canonical_json(obj) -> bytes:
                       ensure_ascii=False).encode("utf-8")
 
 
+def normalize_amount(value: str) -> str:
+    """Canonical amount string: "1.50" -> "1.5", "5.0" -> "5".
+
+    Used everywhere an amount/cap enters a hash or signed policy, so the
+    same numeric value always produces the same bytes in Python and JS.
+    """
+    return format(Decimal(value).normalize(), "f")
+
+
 def _amount(value: str) -> Decimal:
     try:
         amount = Decimal(value)
@@ -68,6 +77,11 @@ class AgentPolicy:
     allowed_recipients: list[str] = field(default_factory=list)
     task_caps: dict[str, str] = field(default_factory=dict)  # task_id -> cap
 
+    def __post_init__(self):
+        self.max_per_tx_xlm = normalize_amount(self.max_per_tx_xlm)
+        self.daily_cap_xlm = normalize_amount(self.daily_cap_xlm)
+        self.task_caps = {k: normalize_amount(v) for k, v in self.task_caps.items()}
+
     def cap_for(self, task_id: str) -> str:
         return self.task_caps.get(task_id, self.max_per_tx_xlm)
 
@@ -79,6 +93,8 @@ class Policy:
     owner: str  # owner Stellar public key (G...)
     agents: dict[str, AgentPolicy]
     version: int = VERSION
+    policy_id: str = ""     # owner-chosen id; bump it when rotating policy
+    valid_until: int = 0    # unix seconds; 0 = no expiry (not recommended)
     signature: str = ""
 
     def unsigned_dict(self) -> dict:
@@ -119,7 +135,10 @@ class Policy:
     def from_dict(cls, d: dict) -> "Policy":
         agents = {name: AgentPolicy(**ap) for name, ap in d["agents"].items()}
         return cls(owner=d["owner"], agents=agents,
-                   version=d.get("version", VERSION), signature=d.get("signature", ""))
+                   version=d.get("version", VERSION),
+                   policy_id=d.get("policy_id", ""),
+                   valid_until=int(d.get("valid_until", 0)),
+                   signature=d.get("signature", ""))
 
     @classmethod
     def load(cls, path: str | Path) -> "Policy":
@@ -134,8 +153,8 @@ def work_payload(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
         "agent": agent,
         "task_id": task_id,
         "recipient": recipient,
-        "amount_xlm": amount_xlm,
-        "cap_xlm": cap_xlm,
+        "amount_xlm": normalize_amount(amount_xlm),
+        "cap_xlm": normalize_amount(cap_xlm),
         "timestamp": timestamp,
         "prompt": prompt,
         "result": result,
@@ -227,6 +246,9 @@ def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
     """
     if not policy.verify_signature():
         raise ValueError("policy signature invalid (forged or unsigned policy)")
+    if policy.valid_until and (now if now is not None else int(time.time())) > policy.valid_until:
+        raise ValueError(f"policy {policy.policy_id or '(unnamed)'} expired at "
+                         f"{policy.valid_until} (valid_until); owner must re-sign")
     ap = policy.agent_policy(agent)
     amount = _amount(amount_xlm)
     if ap.allowed_recipients and recipient not in ap.allowed_recipients:
@@ -278,6 +300,7 @@ def pay_for_work(
 ) -> Receipt:
     """Enforce the signed policy, then pay with memo-hash = SHA-256(payload)."""
     now = int(time.time())
+    amount_xlm = normalize_amount(amount_xlm)
     cap = enforce_policy(policy, agent=agent, task_id=task_id, recipient=recipient,
                          amount_xlm=amount_xlm, receipts_dir=receipts_dir, now=now)
     digest = work_hash(agent=agent, task_id=task_id, recipient=recipient,
@@ -354,8 +377,11 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
         policy and policy.verify_signature() and policy.owner == receipt.owner
         and (expected_owner is None or policy.owner == expected_owner))
     # 3. Cap in the receipt is exactly the signed policy's cap, amount within.
+    checks["policy_not_expired"] = bool(
+        policy and (not policy.valid_until
+                    or receipt.created_at <= policy.valid_until))
     checks["within_signed_cap"] = bool(
-        ap and receipt.cap_xlm == ap.cap_for(receipt.task_id)
+        ap and Decimal(receipt.cap_xlm) == Decimal(ap.cap_for(receipt.task_id))
         and Decimal(receipt.amount_xlm) <= Decimal(receipt.cap_xlm))
     # 4. Recipient is on the signed allowlist.
     checks["recipient_allowlisted"] = bool(
@@ -386,9 +412,10 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
                 memo_hex = base64.b64decode(tx["memo"]).hex()
             except Exception:
                 memo_hex = ""
+        checks["tx_successful"] = tx.get("successful") is True
         checks["memo_hash_matches"] = memo_hex == receipt.work_hash
         payments = [op for op in ops if op.get("type") == "payment"]
-        checks["payment_matches"] = any(
+        checks["payment_matches"] = checks["tx_successful"] and any(
             op.get("from") == receipt.payer
             and op.get("to") == receipt.recipient
             and Decimal(op.get("amount", "0")) == Decimal(receipt.amount_xlm)
@@ -429,7 +456,8 @@ def receipted_task(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
 
 # -------------------------------------------------------------------- CLI
 def _demo_policy(owner: Keypair, agent_wallet: str) -> Policy:
-    return Policy(owner=owner.public_key, agents={
+    return Policy(owner=owner.public_key, policy_id="demo-policy-1",
+                  valid_until=int(time.time()) + 30 * 86_400, agents={
         "research-agent": AgentPolicy(
             max_per_tx_xlm="5.0", daily_cap_xlm="12.0",
             allowed_recipients=[agent_wallet],

@@ -19,6 +19,7 @@ from agent_receipt import (
     enforce_policy,
     fund_testnet,
     pay_for_work,
+    normalize_amount,
     verify_receipt,
     work_hash,
 )
@@ -94,11 +95,11 @@ def test_enforce_allows_within_policy(tmp_path):
     cap = enforce_policy(make_policy(), agent="research-agent", task_id="t1",
                          recipient=AGENT_WALLET, amount_xlm="5.0",
                          receipts_dir=tmp_path)
-    assert cap == "5.0"
+    assert cap == "5"  # normalized
     cap = enforce_policy(make_policy(), agent="research-agent",
                          task_id="big-report", recipient=AGENT_WALLET,
                          amount_xlm="10", receipts_dir=tmp_path)
-    assert cap == "20.0"  # exact-task cap overrides per-tx cap
+    assert cap == "20"  # normalized; exact-task cap overrides per-tx cap
 
 
 def test_enforce_blocks_over_budget_unknown_and_bad_amounts(tmp_path):
@@ -154,7 +155,7 @@ def test_enforce_blocks_cumulative_daily_cap(tmp_path):
     # ...while 2.0 still fits exactly.
     assert enforce_policy(policy, agent="research-agent", task_id="t3",
                           recipient=AGENT_WALLET, amount_xlm="2.0",
-                          receipts_dir=tmp_path) == "5.0"
+                          receipts_dir=tmp_path) == "5"
 
 
 # -------------------------------------------------------------- verifier
@@ -249,3 +250,78 @@ def test_live_testnet_pay_verify_and_attacks(tmp_path):
                      amount_xlm="1.5", prompt="prompt", result="result",
                      agent="research-agent", task_id="pytest-live",
                      policy=policy, receipts_dir=tmp_path)
+
+
+def test_unicode_hash_matches_js_verifier():
+    # Vector computed with the exact canonical() from docs/index.html under
+    # Node (JSON.stringify + TextEncoder UTF-8): identical bytes and hash.
+    # Guards the ensure_ascii trap: Python must emit raw UTF-8, not \uXXXX.
+    h = work_hash(**hash_kwargs(
+        task_id="t-ü", recipient="G" + "A" * 55,
+        amount_xlm="1.50", cap_xlm="5.0",
+        prompt="Résumé “café” ☕ — naïve", result="Done ✅ pedas 🌶️ gurih"))
+    assert h == "9fc7bd8372ecaa9190a9c75c81746c1da3b2657e42e4d82e29d5cffdbfcb2ad0"
+
+
+def test_amount_normalization_same_hash():
+    assert normalize_amount("1.50") == normalize_amount("1.5") == "1.5"
+    assert normalize_amount("5.0") == "5"
+    assert normalize_amount("0.1000000") == "0.1"
+    assert work_hash(**hash_kwargs(amount_xlm="1.50", cap_xlm="5.00")) == \
+        work_hash(**hash_kwargs(amount_xlm="1.5", cap_xlm="5"))
+
+
+def test_expired_policy_rejected(tmp_path):
+    policy = Policy(owner=OWNER.public_key, policy_id="p-old",
+                    valid_until=int(time.time()) - 60, agents={
+        "research-agent": AgentPolicy(max_per_tx_xlm="5.0", daily_cap_xlm="12.0",
+                                      allowed_recipients=[AGENT_WALLET])
+    }).sign(OWNER.secret)
+    with pytest.raises(ValueError, match="expired"):
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="1.5",
+                       receipts_dir=tmp_path)
+    # Receipt created after valid_until also fails verification.
+    r = make_receipt(policy, tmp_path)
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["policy_not_expired"]
+
+
+def test_horizon_requires_successful_native_payment(tmp_path, monkeypatch):
+    import agent_receipt
+    policy = make_policy()
+    r = make_receipt(policy, tmp_path)
+    import base64 as b64
+    memo = b64.b64encode(bytes.fromhex(r.work_hash)).decode()
+
+    class FakeCall:
+        def __init__(self, value): self.value = value
+        def call(self): return self.value
+    class FakeServer:
+        def __init__(self, successful, asset_type):
+            self.successful, self.asset_type = successful, asset_type
+        def transactions(self):
+            outer = self
+            class T:
+                def transaction(self, h):
+                    return FakeCall({"successful": outer.successful,
+                                     "memo_type": "hash", "memo": memo})
+            return T()
+        def operations(self):
+            outer = self
+            class O:
+                def for_transaction(self, h):
+                    return FakeCall({"_embedded": {"records": [{
+                        "type": "payment", "from": r.payer, "to": r.recipient,
+                        "amount": "1.5000000", "asset_type": outer.asset_type}]}})
+            return O()
+    for successful, asset, ok in [(True, "native", True),
+                                  (False, "native", False),   # failed tx
+                                  (True, "credit_alphanum4", False)]:  # fake XLM
+        monkeypatch.setattr(agent_receipt, "_server",
+                            lambda url, s=successful, a=asset: FakeServer(s, a))
+        v = verify_receipt(r, expected_owner=OWNER.public_key,
+                           receipts_dir=tmp_path, check_chain=True)
+        assert v.ok is ok, (successful, asset, v.detail)
+        assert v.checks["tx_successful"] is successful

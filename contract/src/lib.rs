@@ -36,6 +36,7 @@ pub enum Error {
     ExceedsDailyCap = 6,
     RecipientNotAllowed = 7,
     EmptyAllowlist = 8,
+    WorkHashAlreadyUsed = 9,
 }
 
 #[contracttype]
@@ -55,6 +56,7 @@ pub struct Config {
 #[derive(Clone)]
 enum DataKey {
     Config,
+    UsedWorkHash(BytesN<32>),
 }
 
 /// Emitted on every successful capped payment. `work_hash` is the
@@ -70,6 +72,15 @@ pub struct Spend {
     pub amount: i128,
     pub spent_today: i128,
     pub day: u64,
+}
+
+/// Emitted when the owner withdraws unspent funds.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Withdraw {
+    #[topic]
+    pub owner: Address,
+    pub amount: i128,
 }
 
 #[contract]
@@ -141,6 +152,13 @@ impl SpendingCap {
             return Err(Error::RecipientNotAllowed);
         }
 
+        // Replay protection: each work_hash can be paid at most once,
+        // enforced on-chain (not just by the client's local receipts).
+        let used_key = DataKey::UsedWorkHash(work_hash.clone());
+        if env.storage().persistent().has(&used_key) {
+            return Err(Error::WorkHashAlreadyUsed);
+        }
+
         let today = Self::current_day(&env);
         if today != config.day {
             config.day = today;
@@ -162,6 +180,10 @@ impl SpendingCap {
         env.storage()
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage().persistent().set(&used_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&used_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         token::Client::new(&env, &config.token).transfer(
             &env.current_contract_address(),
@@ -179,6 +201,35 @@ impl SpendingCap {
         .publish(&env);
 
         Ok(new_spent)
+    }
+
+    /// Owner-only: withdraw unspent funds back to the owner. The agent
+    /// can never call this; only the owner who funded the contract can
+    /// recover funds above what the caps let the agent spend.
+    pub fn withdraw(env: Env, amount: i128) -> Result<(), Error> {
+        let config = Self::load(&env)?;
+        config.owner.require_auth();
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        token::Client::new(&env, &config.token).transfer(
+            &env.current_contract_address(),
+            &config.owner,
+            &amount,
+        );
+        Withdraw {
+            owner: config.owner.clone(),
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether this work_hash has already been paid (replay check).
+    pub fn work_hash_used(env: Env, work_hash: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::UsedWorkHash(work_hash))
     }
 
     /// Owner-only: adjust the caps (e.g. tighten after a bad day).
@@ -284,5 +335,45 @@ mod test {
             Err(Ok(Error::RecipientNotAllowed))
         );
         assert_eq!(client.spent_today(), 0);
+    }
+
+    #[test]
+    fn pay_replay_rejected_and_owner_withdraws() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        // Real Stellar Asset Contract so transfers actually move balances.
+        let sac = env.register_stellar_asset_contract_v2(owner.clone());
+        let token = sac.address();
+        let token_client = token::Client::new(&env, &token);
+        let id = env.register(SpendingCap, ());
+        let client = SpendingCapClient::new(&env, &id);
+        client.init(
+            &owner,
+            &agent,
+            &token,
+            &15_000_000,
+            &50_000_000,
+            &vec![&env, recipient.clone()],
+        );
+        token::StellarAssetClient::new(&env, &token).mint(&id, &100_000_000);
+        let hash = BytesN::from_array(&env, &[9u8; 32]);
+        assert_eq!(client.authorize_and_pay(&recipient, &15_000_000, &hash), 15_000_000);
+        assert_eq!(token_client.balance(&recipient), 15_000_000);
+        assert!(client.work_hash_used(&hash));
+        // Same work_hash again: on-chain replay rejection, no tokens move.
+        assert_eq!(
+            client.try_authorize_and_pay(&recipient, &15_000_000, &hash),
+            Err(Ok(Error::WorkHashAlreadyUsed))
+        );
+        assert_eq!(token_client.balance(&recipient), 15_000_000);
+        // Owner withdraws the unspent remainder.
+        client.withdraw(&85_000_000);
+        assert_eq!(token_client.balance(&owner), 85_000_000);
+        assert_eq!(client.balance(), 0);
+        // Invalid withdraw amount rejected.
+        assert_eq!(client.try_withdraw(&0), Err(Ok(Error::InvalidAmount)));
     }
 }

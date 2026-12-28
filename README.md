@@ -4,6 +4,15 @@
 
 Built for Stellar Hacks: Full Orbit. Runs on Stellar **testnet** (no real funds).
 
+![Web verifier: VERIFIED, then TAMPERED after editing one character](docs/assets/web-verifier.png)
+
+**Defense in depth, two layers.** Layer 1 (audit + work integrity): an
+owner-signed policy plus a MEMO_HASH payment bound to the exact work —
+anyone can verify who paid what, for which result, under which cap.
+Layer 2 (hard enforcement): a Soroban vault contract holds the funds and
+itself rejects over-cap, non-allowlisted, or replayed payments, while the
+owner can withdraw unspent funds. Same caps, same work hash, both layers.
+
 - **Live web verifier:** open [`docs/index.html`](docs/index.html) (or serve the
   repo with GitHub Pages) — click *Load demo receipt*, see ✅ VERIFIED against
   live Horizon data, edit one character of the result, watch it flip to
@@ -12,14 +21,15 @@ Built for Stellar Hacks: Full Orbit. Runs on Stellar **testnet** (no real funds)
   verification, and five attack tests (tamper, forged cap, replay,
   non-allowlisted recipient, over-budget), all rejected.
 - **Testnet proof:** tx
-  [`69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303`](https://stellar.expert/explorer/testnet/tx/69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303)
-  — 1.5 XLM, memo-hash `5a5ba5d4…523fde` = SHA-256 of the canonical work payload.
+  [`f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0`](https://stellar.expert/explorer/testnet/tx/f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0)
+  — 1.5 XLM, memo-hash `eb8173d3…8c6c0` = SHA-256 of the canonical work payload.
 - **Soroban spending-cap contract (on-chain enforcement):**
-  [`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`](https://stellar.expert/explorer/testnet/contract/CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R)
+  [`CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM`](https://stellar.expert/explorer/testnet/contract/CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM)
   — agent paid 1.5 XLM through it in tx
-  [`61279704…2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07);
-  a 10 XLM attempt was rejected on-chain (`ExceedsPerTxCap`). See
-  [`contract/README.md`](contract/README.md).
+  [`179a5d24…0a5e`](https://stellar.expert/explorer/testnet/tx/179a5d24a45ee8ec5659d41e976c3442ed82c4de992c8e149dcdab1d42d10a5e);
+  a 10 XLM attempt was rejected on-chain (`ExceedsPerTxCap`), replaying
+  the same work hash was rejected (`WorkHashAlreadyUsed`), and the owner
+  withdrew the unspent 8.5 XLM. See [`contract/README.md`](contract/README.md).
 
 ## The problem
 
@@ -32,25 +42,27 @@ reference can be swapped; a cap recorded in an unsigned file can be forged.
 
 ## Why Stellar
 
-Stellar is built for exactly this: payments settle in ~5 seconds for a
-fraction of a cent, the native **memo-hash field is exactly 32 bytes** — a
-full SHA-256 fits with no truncation and no off-chain reference scheme — and
-Horizon gives anyone a public, independent verification path, and Soroban
-contracts enforce the spending cap on-chain (deployed — see below).
+Payments settle in ~5 seconds for a fraction of a cent. The native
+memo-hash field is exactly 32 bytes, so a full SHA-256 fits — no
+truncation, no off-chain reference scheme. Horizon gives anyone a public
+verification path. Soroban enforces the same caps on-chain.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    O[Owner] -->|signs Ed25519 policy:<br/>per-tx cap, daily cap,<br/>recipient allowlist| P[policy.json]
-    A[Agent finishes task] --> H[Canonical-JSON payload<br/>version, agent, task_id, recipient,<br/>amount, cap, timestamp, prompt, result]
-    H -->|SHA-256| M[memo-hash]
-    P -->|enforced before signing| PAY[Stellar payment<br/>+ memo-hash]
-    M --> PAY
-    PAY --> TX[(Stellar testnet tx)]
+    O[Owner] -->|signs Ed25519 policy:<br/>per-tx + daily cap, allowlist,<br/>policy_id + valid_until| P[policy.json]
+    O -->|funds| VAULT[Soroban vault<br/>Layer 2: hard enforcement]
+    A[Agent finishes task] --> H[Canonical-JSON payload<br/>agent, task_id, recipient, amount,<br/>cap, timestamp, prompt, result]
+    H -->|SHA-256 work_hash| PAY{Payment path}
+    P -->|Layer 1: enforced<br/>before signing| PAY
+    PAY -->|classic: payment + MEMO_HASH| TX[(Stellar testnet tx)]
+    PAY -->|vault: authorize_and_pay<br/>cap + allowlist + replay check| VAULT
+    VAULT -->|transfer + Spend event<br/>with work_hash| TX
+    O -->|withdraw unspent| VAULT
     TX --> V[Independent verifier<br/>Python CLI or web page]
     R[Receipt bundle JSON<br/>work + signed policy + tx hash] --> V
-    V -->|recompute hash, check owner signature,<br/>cap, allowlist, daily total, task_id unique,<br/>memo-hash + payment via Horizon| OK{VERIFIED /<br/>REJECTED}
+    V --> OK{VERIFIED / REJECTED}
 ```
 
 1. **Owner signs a spending policy** (`policy.json`, see
@@ -85,7 +97,7 @@ flowchart LR
 
 Creates a venv, installs `stellar-sdk`, runs the full demo: fresh testnet
 accounts funded via Friendbot, owner-signed policy, 1.5 XLM capped payment
-bound to the hashed result, 8/8 verification checks PASS against Horizon,
+bound to the hashed result, 10/10 verification checks PASS against Horizon,
 then tamper / forged-cap / replay / rogue-recipient / over-budget attacks —
 all rejected or blocked before signing. Requires Python 3.10+ and network
 access to Stellar testnet.
@@ -131,23 +143,30 @@ in [`contract/`](contract/) makes them *impossible* for funds held by the
 contract. `authorize_and_pay(recipient, amount, work_hash)` requires agent
 auth, checks per-tx cap, recipient allowlist and cumulative UTC-day cap,
 transfers native XLM via the SAC, and emits a `Spend` event carrying the
-work hash. Owner-only `set_caps` / `add_recipient`.
+work hash. Each `work_hash` can be paid at most once — replay is rejected
+on-chain, not just by the client's local receipts. Owner-only
+`set_caps` / `add_recipient` / `withdraw(amount)` (recover unspent funds;
+the agent can never withdraw).
 
 Deployed on testnet:
-[`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`](https://stellar.expert/explorer/testnet/contract/CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R)
+[`CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM`](https://stellar.expert/explorer/testnet/contract/CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM)
 (max 1.5 XLM/tx, 5 XLM/day). Agent payment of 1.5 XLM:
-[`612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07)
-— recipient balance +1.5 XLM, `spent_today` 1.5 / `remaining_today` 3.5 XLM
-afterwards. A 10 XLM attempt was rejected at simulation with
-`Error(Contract, #5)` (`ExceedsPerTxCap`); no tokens moved. Full deployment
-proof and redeploy steps: [`contract/README.md`](contract/README.md).
+[`179a5d24a45ee8ec5659d41e976c3442ed82c4de992c8e149dcdab1d42d10a5e`](https://stellar.expert/explorer/testnet/tx/179a5d24a45ee8ec5659d41e976c3442ed82c4de992c8e149dcdab1d42d10a5e)
+— `spent_today` 1.5 / `remaining_today` 3.5 XLM afterwards. A 10 XLM
+attempt was rejected at simulation with `Error(Contract, #5)`
+(`ExceedsPerTxCap`) and replaying the same work hash with
+`Error(Contract, #9)` (`WorkHashAlreadyUsed`); no tokens moved either
+time. The owner then withdrew the unspent 8.5 XLM in tx
+[`4bf43191…bbf03a`](https://stellar.expert/explorer/testnet/tx/4bf43191fa09abf6d02b4623a3f832ed2d8e7af58042fe82a0895a56bfbbf03a),
+leaving contract balance 0. Full deployment proof and redeploy steps:
+[`contract/README.md`](contract/README.md).
 
 ## Testnet proof (real transactions)
 
-- Hardened demo payment, 8/8 checks verified against Horizon:
-  [`69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303`](https://stellar.expert/explorer/testnet/tx/69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303)
+- Hardened demo payment, 10/10 checks verified against Horizon:
+  [`f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0`](https://stellar.expert/explorer/testnet/tx/f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0)
   — 1.5 XLM, memo-hash = SHA-256 of the canonical payload
-  (`5a5ba5d4d7cedc5ff22f3f4fab50b251905d44397b9dadc2de7276ee4e523fde`).
+  (`eb8173d3995f17008accb18f45016fa69f505c4046b4c7b8a321a70131e8c6c0`).
   This exact receipt is embedded in the web verifier.
 - Earlier v1 payments:
   [`1f489169…e19e`](https://stellar.expert/explorer/testnet/tx/1f489169d66a2be098a82e08b32ff0b99542a9e7384a2a2ca35efaf8a338e19e),
@@ -156,13 +175,18 @@ proof and redeploy steps: [`contract/README.md`](contract/README.md).
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q                          # 15 unit tests
-AGENT_RECEIPT_LIVE=1 .venv/bin/python -m pytest -q     # + live testnet pay/verify/attacks (16)
+.venv/bin/python -m pytest -q                          # 19 unit tests
+AGENT_RECEIPT_LIVE=1 .venv/bin/python -m pytest -q     # + live testnet pay/verify/attacks (20)
 ```
 
-Unit tests cover: hash binds every field, delimiter collision, policy
-signature + forged cap, swapped owner (pinned), replay duplicate task_id,
-cumulative daily cap, recipient allowlist, tamper rejection.
+Unit tests cover: hash binds every field, delimiter collision, Unicode
+hash parity with the JS verifier, amount normalization (`1.50` = `1.5`),
+policy signature + forged cap, expired policy, swapped owner (pinned),
+replay duplicate task_id, cumulative daily cap, recipient allowlist,
+tamper rejection, and Horizon checks (failed tx / non-native asset
+rejected). Contract tests (`cd contract && cargo test`, 2 tests) cover
+over-cap + unlisted recipient, on-chain replay rejection, and owner
+withdrawal with real SAC transfers.
 
 ## Architecture
 
@@ -181,13 +205,27 @@ database — receipts and policy are JSON files.
   outside the contract is still only bound by the signed-policy/verifier
   layer (violations detectable, caps unforgeable). Contract limits: one
   agent/token/allowlist per instance, caps global not per-task, UTC-day
-  window, no owner withdrawal yet, unaudited — see `contract/README.md`.
+  window, unaudited — see `contract/README.md`.
 - **Pin the owner key.** Verification checks the policy signature against
   the embedded owner; pass `--owner` (or compare the owner shown in the web
   verifier) so a payer can't swap in their own owner+policy pair.
-- **Daily-cap accounting reads the local receipts directory.** A verifier
-  with only one bundle can check per-tx cap/allowlist/signature/hash/chain,
-  but cumulative totals need the full receipt set.
+- **Daily-cap and replay accounting (Layer 1) read the local receipts
+  directory.** A verifier with only one bundle can check per-tx
+  cap/allowlist/signature/expiry/hash/chain, but cumulative totals and
+  task_id uniqueness need the full receipt set — an agent restarted in a
+  fresh container without the old `receipts/` could re-pay a task_id
+  through the classic path. The Soroban vault closes this for
+  contract-held funds: used work hashes are stored on-chain and replay
+  traps. (Used-hash entries are persistent storage with TTL extension;
+  a production version should also handle archival/restore.)
+- **Policy expiry is enforced, revocation is rotation.** Policies carry
+  `policy_id` + `valid_until` inside the signed payload; expired policies
+  are rejected at pay time and receipts created after expiry fail
+  verification. There is no on-chain revocation list — rotating means
+  issuing a new `policy_id` and pinning it out-of-band.
+- **UTC-day window boundary.** Both layers use a fixed UTC day, so an
+  agent could spend the full daily cap at 23:59 UTC and again at 00:01
+  UTC. A sliding 24 h window is the planned fix.
 - **The receipt proves binding, not quality.** It proves this payment was
   for this exact work under this exact policy; whether the result is *good*
   is still a human/judge call.

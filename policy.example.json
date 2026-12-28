@@ -5,9 +5,15 @@
     "research-agent": {
       "max_per_tx_xlm": "5.0",
       "daily_cap_xlm": "12.0",
-      "allowed_recipients": ["G...AGENT_WALLET..."],
-      "task_caps": {"big-report": "20.0"}
+      "allowed_recipients": [
+        "G...AGENT_WALLET..."
+      ],
+      "task_caps": {
+        "big-report": "20.0"
+      }
     }
   },
-  "signature": ""
+  "signature": "",
+  "policy_id": "policy-2026-12-01",
+  "valid_until": 1799000000
 }

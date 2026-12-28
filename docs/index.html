@@ -50,32 +50,38 @@ transaction from Horizon to confirm memo-hash, payer, recipient and amount.</p>
 // Real demo receipt from `./run.sh` (Stellar testnet). Regenerate by running
 // the demo and pasting receipts/demo-*.json here.
 const DEMO_RECEIPT = {
-  "task_id": "demo-1798445117",
+  "task_id": "demo-1798446237",
   "agent": "research-agent",
   "prompt": "Summarize why agent payments need receipts.",
   "result": "Payments without work-bound receipts cannot be audited after the fact.",
-  "work_hash": "5a5ba5d4d7cedc5ff22f3f4fab50b251905d44397b9dadc2de7276ee4e523fde",
-  "payer": "GCGEEDEUEF7BMN2ANIOYTPEO52WOBOXOCP7GWF7TFIDCKE77VFPXC6CX",
-  "recipient": "GDSTJVUGOR7ZKYGLY6CY4MCOYDSXRRXQ7B6GU742YU6LWLEFXYAP6X5X",
+  "work_hash": "eb8173d3995f17008accb18f45016fa69f505c4046b4c7b8a321a70131e8c6c0",
+  "payer": "GDHEVED6TVJWCIBIHXE4QKZAMRW5RV5KIWTEZSMGGMEEDSVHZLFRI7G4",
+  "recipient": "GD7F6P2L3MMMHIARBDVWEDKWDTUJYFM5ZOOCLPG5VEAORZUELN5NIV7T",
   "amount_xlm": "1.5",
-  "cap_xlm": "5.0",
-  "owner": "GCTOOEYAYIYOOPPXVMT5FTSZ4QXZQ5LYKRVVZBDW3X4FZJ3U4UQ5DG3U",
+  "cap_xlm": "5",
+  "owner": "GCTI2GOYDSOHLTDCRRJ2FA2WM3HWQFTQWM3GIPZARGJLGAUKPTKXCD5A",
   "policy": {
-    "owner": "GCTOOEYAYIYOOPPXVMT5FTSZ4QXZQ5LYKRVVZBDW3X4FZJ3U4UQ5DG3U",
+    "owner": "GCTI2GOYDSOHLTDCRRJ2FA2WM3HWQFTQWM3GIPZARGJLGAUKPTKXCD5A",
     "agents": {
       "research-agent": {
-        "max_per_tx_xlm": "5.0",
-        "daily_cap_xlm": "12.0",
-        "allowed_recipients": ["GDSTJVUGOR7ZKYGLY6CY4MCOYDSXRRXQ7B6GU742YU6LWLEFXYAP6X5X"],
-        "task_caps": {"big-report": "20.0"}
+        "max_per_tx_xlm": "5",
+        "daily_cap_xlm": "12",
+        "allowed_recipients": [
+          "GD7F6P2L3MMMHIARBDVWEDKWDTUJYFM5ZOOCLPG5VEAORZUELN5NIV7T"
+        ],
+        "task_caps": {
+          "big-report": "20"
+        }
       }
     },
     "version": 2,
-    "signature": "TzEp4yVoiOSi4I3wZnBNS48/oHe3wYA1vAHtLqKte8KMJYKsVkMzGgebtxA+Jge6mTPvrq1NaSppFdiP/ZUVCQ=="
+    "policy_id": "demo-policy-1",
+    "valid_until": 1801038237,
+    "signature": "BZQzYX+yh1nbjmpXZrKqH+DMsm7+QUPd2RFo1bBa62Q0TTjzukfzK2F4yqfAZwrbxjdCZCkcWeWgvVHhKWfRCg=="
   },
-  "tx_hash": "69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303",
+  "tx_hash": "f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0",
   "network": "testnet",
-  "created_at": 1798445117,
+  "created_at": 1798446237,
   "version": 2
 };
 const HORIZON = "https://horizon-testnet.stellar.org";
@@ -88,6 +94,13 @@ function canonical(obj) {
   if (Array.isArray(obj)) return "[" + obj.map(canonical).join(",") + "]";
   return "{" + Object.keys(obj).sort()
     .map(k => JSON.stringify(k) + ":" + canonical(obj[k])).join(",") + "}";
+}
+// Canonical amount string matching Python normalize_amount: "1.50"->"1.5", "5.0"->"5"
+function normalizeAmount(v) {
+  let [i, f = ""] = String(v).split(".");
+  f = f.replace(/0+$/, "");
+  i = i.replace(/^0+(?=\d)/, "");
+  return f ? i + "." + f : i;
 }
 async function sha256hex(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -120,8 +133,8 @@ async function render() {
   const result = document.getElementById("result").value;
   const payload = {
     version: 2, agent: receipt.agent, task_id: receipt.task_id,
-    recipient: receipt.recipient, amount_xlm: receipt.amount_xlm,
-    cap_xlm: receipt.cap_xlm, timestamp: receipt.created_at,
+    recipient: receipt.recipient, amount_xlm: normalizeAmount(receipt.amount_xlm),
+    cap_xlm: normalizeAmount(receipt.cap_xlm), timestamp: receipt.created_at,
     prompt: receipt.prompt, result: result
   };
   const digest = await sha256hex(canonical(payload));
@@ -132,10 +145,14 @@ async function render() {
     ["Hash matches work (tamper detection)", digest === receipt.work_hash],
     ["Owner signature on policy valid",
       sig === null ? "unsupported in this browser (Python verifier checks it)" : sig],
+    ["Policy not expired at payment time",
+      !receipt.policy.valid_until || receipt.created_at <= receipt.policy.valid_until],
     ["Amount within signed cap",
-      receipt.cap_xlm === cap && parseFloat(receipt.amount_xlm) <= parseFloat(cap)],
+      normalizeAmount(receipt.cap_xlm) === normalizeAmount(cap) &&
+      parseFloat(receipt.amount_xlm) <= parseFloat(cap)],
     ["Recipient on signed allowlist",
       !ap.allowed_recipients || ap.allowed_recipients.includes(receipt.recipient)],
+    ["On-chain tx successful", chain ? chain.successful : "loading…"],
     ["On-chain memo-hash matches", chain ? chain.memoHex === receipt.work_hash : "loading…"],
     ["On-chain payment matches", chain ? chain.paymentOk : "loading…"]
   ];
@@ -164,12 +181,12 @@ async function loadChain() {
   const memoHex = tx.memo_type === "hash" && tx.memo
     ? [...Uint8Array.from(atob(tx.memo), c => c.charCodeAt(0))]
         .map(b => b.toString(16).padStart(2, "0")).join("") : "";
-  const paymentOk = ops._embedded.records.some(op =>
+  const paymentOk = tx.successful === true && ops._embedded.records.some(op =>
     op.type === "payment" && op.from === receipt.payer &&
     op.to === receipt.recipient &&
     parseFloat(op.amount) === parseFloat(receipt.amount_xlm) &&
     op.asset_type === "native");
-  chain = {memoHex, paymentOk};
+  chain = {memoHex, paymentOk, successful: tx.successful === true};
   render();
 }
 

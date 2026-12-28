@@ -26,36 +26,50 @@ Amounts are i128 in stroops (1 XLM = 10,000,000).
   typed error (`ExceedsPerTxCap` = #5, `ExceedsDailyCap` = #6,
   `RecipientNotAllowed` = #7) and no tokens move.
 - `set_caps(max_per_tx, daily_cap)`, `add_recipient(recipient)` — owner-only.
+- `withdraw(amount)` — owner-only (`owner.require_auth()`); transfers
+  unspent funds back to the owner and emits `Withdraw { owner, amount }`.
+  The agent can never withdraw.
+- `work_hash_used(work_hash) -> bool` — replay check. Used work hashes are
+  stored in persistent storage; `authorize_and_pay` traps with
+  `WorkHashAlreadyUsed` (#9) if the same hash is paid twice.
 - `config()`, `spent_today()`, `remaining_today()`, `balance()` — read-only.
 
 Fund the contract by transferring the token to the contract address
 (e.g. invoking `transfer` on the native SAC). The agent can never move
 more than the caps, however much the contract holds.
 
-## Testnet deployment (28 Dec 2026)
+## Testnet deployment (28 Dec 2026, v2 with withdraw + replay protection)
 
-- Contract: [`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`](https://stellar.expert/explorer/testnet/contract/CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R)
-- WASM upload: [`1b55c1168b1f14f4bdacd14da528b44093d34b56ad668f9636ab3f0b3495f7db`](https://stellar.expert/explorer/testnet/tx/1b55c1168b1f14f4bdacd14da528b44093d34b56ad668f9636ab3f0b3495f7db)
-  (WASM hash `5b9efc44635fa04c0228db6cec7831255a59aeea5db3566e45b31270027f0c2e`, 7,663 bytes optimized)
-- Deploy: [`31fbeb3057a9042cf9cfc0262ae9d32437d024e6cada949a51acfda58018da19`](https://stellar.expert/explorer/testnet/tx/31fbeb3057a9042cf9cfc0262ae9d32437d024e6cada949a51acfda58018da19)
+- Contract: [`CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM`](https://stellar.expert/explorer/testnet/contract/CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM)
+- WASM upload: [`a523aab542973be4f198031a3fdf5156c06b523d806f303eba0552cb25049448`](https://stellar.expert/explorer/testnet/tx/a523aab542973be4f198031a3fdf5156c06b523d806f303eba0552cb25049448)
+  (WASM hash `ddc389c92b64982ef21f91fd7aee85997470fed2115f754fa02d50cac352424e`, 8,982 bytes)
+- Deploy: [`5dad3fc6545cc7d2367b9d3151f12f6cc8a4b01356ff818512e01c4d0429d47c`](https://stellar.expert/explorer/testnet/tx/5dad3fc6545cc7d2367b9d3151f12f6cc8a4b01356ff818512e01c4d0429d47c)
 - Init (owner `GANBW24V3VKQQLA7WZVUTUL6CPOF4TJKYLZQBCB4LGPA63N7ONJITRPJ`,
   agent `GBDFT2VS3C7QK4VJ3KSGIJOZ6DU4BAMWJMU2EC7KIK5TP6EFLE4GB656`,
   token = native SAC `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`,
   max 1.5 XLM/tx, daily cap 5 XLM, allowlist =
   [`GAIW65VQY622IXCRATFGVZX6ZRQKG3FJRKXO3QSEUTNOEDIVEPKK6GFT`]):
-  [`a4699996e7410159fec74c9ff706bf6d9397d42129a2ad1eef567cd477da7f19`](https://stellar.expert/explorer/testnet/tx/a4699996e7410159fec74c9ff706bf6d9397d42129a2ad1eef567cd477da7f19)
+  [`7914aba706973868889c31245019e744b03dc2d1773b4eda1c8c85a8843e29af`](https://stellar.expert/explorer/testnet/tx/7914aba706973868889c31245019e744b03dc2d1773b4eda1c8c85a8843e29af)
 - Fund contract with 10 XLM:
-  [`6d27a74c55740d63607088af569b25a5252664e8ac481dfd254336d52c490851`](https://stellar.expert/explorer/testnet/tx/6d27a74c55740d63607088af569b25a5252664e8ac481dfd254336d52c490851)
+  [`4fac71da4f7e97ee9a3f1ae6e28a1d81b3588737de44c29e5a07b0215b02b8e1`](https://stellar.expert/explorer/testnet/tx/4fac71da4f7e97ee9a3f1ae6e28a1d81b3588737de44c29e5a07b0215b02b8e1)
 - Agent pays 1.5 XLM, `work_hash`
-  `5fcdca3c519c6d7bda96a8905e546eb9a9b4ec65895863fb4251bf9763413a87`
-  (= SHA-256 of `"Summarize the report\n---\nReport summary: caps enforced on-chain."`):
-  [`612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07)
+  `9486af689ebe14cf2ae65e11c13530c96e7b4315bdcfe5ca2dc29a2db7d8e150`:
+  [`179a5d24a45ee8ec5659d41e976c3442ed82c4de992c8e149dcdab1d42d10a5e`](https://stellar.expert/explorer/testnet/tx/179a5d24a45ee8ec5659d41e976c3442ed82c4de992c8e149dcdab1d42d10a5e)
   — SAC `transfer` event contract → recipient 15,000,000 stroops plus the
-  `Spend` event; recipient balance 10,000 → 10,001.5 XLM, contract
-  balance 8.5 XLM, `spent_today` 1.5 XLM, `remaining_today` 3.5 XLM.
+  `Spend` event; `spent_today` 1.5 XLM, `remaining_today` 3.5 XLM.
 - Over-cap attempt (10 XLM vs 1.5 XLM per-tx cap): rejected at
   simulation with `Error(Contract, #5)` (`ExceedsPerTxCap`); no
   transaction submitted, no tokens moved.
+- Replay attempt (same `work_hash`, 1.5 XLM): rejected at simulation
+  with `Error(Contract, #9)` (`WorkHashAlreadyUsed`); no tokens moved.
+- Owner withdraws unspent 8.5 XLM:
+  [`4bf43191fa09abf6d02b4623a3f832ed2d8e7af58042fe82a0895a56bfbbf03a`](https://stellar.expert/explorer/testnet/tx/4bf43191fa09abf6d02b4623a3f832ed2d8e7af58042fe82a0895a56bfbbf03a)
+  — SAC transfer contract → owner 85,000,000 stroops plus `Withdraw`
+  event; contract `balance()` = 0 afterwards.
+
+Previous v1 deployment (no withdraw/replay):
+`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`, agent payment
+[`612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07).
 
 ## Build / redeploy
 
@@ -65,7 +79,7 @@ Requires Rust (≥1.84, `wasm32v1-none` target) and Stellar CLI 30.x
 ```bash
 rustup target add wasm32v1-none
 stellar contract build          # target/wasm32v1-none/release/spending_cap.wasm
-cargo test                      # 1 unit test: over-cap + unlisted recipient rejected
+cargo test                      # 2 unit tests: caps/allowlist, replay + withdraw (real SAC)
 stellar keys generate owner --network testnet --fund
 stellar contract deploy --wasm target/wasm32v1-none/release/spending_cap.wasm \
   --source-account owner --network testnet
@@ -87,9 +101,10 @@ stellar contract invoke --id <C...> --source-account agent --network testnet -- 
 - One agent, one token, one allowlist per contract instance; caps are
   global, not per-task (the Python client's per-task caps remain the
   finer-grained layer).
-- Daily window is the UTC epoch day, not a rolling 24 h window.
-- No owner withdrawal function: funds above what the agent can spend
-  under the caps stay in the contract until caps are raised. Deliberate
-  for the demo (the cap is credible), but a production version needs a
-  governed exit.
+- Daily window is the UTC epoch day, not a rolling 24 h window: the full
+  daily cap could be spent at 23:59 UTC and again at 00:01 UTC. Sliding
+  24 h window is the planned fix.
+- Used work hashes live in persistent storage with TTL extension on
+  write; entries not touched for a long time can be archived and would
+  need restore before the replay check sees them again.
 - Testnet only as deployed; unaudited.
