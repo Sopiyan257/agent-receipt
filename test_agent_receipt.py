@@ -1,72 +1,251 @@
-"""Unit tests (offline) + one live testnet integration test."""
+"""Unit tests (offline) + one live testnet integration test.
+
+Covers the audit findings: delimiter collision, forged/unsigned cap,
+replay (duplicate task_id), cumulative daily cap, recipient allowlist.
+"""
+import copy
+import json
 import os
+import time
+from dataclasses import asdict
 
 import pytest
 from stellar_sdk import Keypair
 
 from agent_receipt import (
-    Cap,
+    AgentPolicy,
+    Policy,
     Receipt,
-    check_cap,
+    enforce_policy,
     fund_testnet,
     pay_for_work,
     verify_receipt,
     work_hash,
 )
 
-CAPS = [Cap(agent="research-agent", task="*", max_xlm="5.0"),
-        Cap(agent="research-agent", task="big-report", max_xlm="20.0")]
+OWNER = Keypair.random()
+AGENT_WALLET = Keypair.random().public_key
+ROGUE_WALLET = Keypair.random().public_key
 
 
-def test_work_hash_binds_prompt_and_result():
-    assert work_hash("p", "r") == work_hash("p", "r")
-    assert work_hash("p", "r") != work_hash("p", "r!")
-    assert work_hash("p", "r") != work_hash("p!", "r")
-    assert len(work_hash("p", "r")) == 64  # full SHA-256, fits memo-hash
+def make_policy(daily="12.0", per_tx="5.0"):
+    return Policy(owner=OWNER.public_key, agents={
+        "research-agent": AgentPolicy(
+            max_per_tx_xlm=per_tx, daily_cap_xlm=daily,
+            allowed_recipients=[AGENT_WALLET],
+            task_caps={"big-report": "20.0"})}).sign(OWNER.secret)
 
 
-def test_cap_allows_within_budget():
-    assert check_cap(CAPS, "research-agent", "any-task", "5.0").max_xlm == "5.0"
+def hash_kwargs(**over):
+    kw = dict(agent="research-agent", task_id="t1", recipient=AGENT_WALLET,
+              amount_xlm="1.5", cap_xlm="5.0", timestamp=1_700_000_000,
+              prompt="p", result="r")
+    kw.update(over)
+    return kw
 
 
-def test_cap_exact_task_overrides_wildcard():
-    assert check_cap(CAPS, "research-agent", "big-report", "15").max_xlm == "20.0"
+def make_receipt(policy, tmp_path, task_id="t1", amount="1.5", created_at=None,
+                 tx_hash="ab" * 32, result="r", prompt="p"):
+    created_at = created_at or int(time.time())
+    cap = policy.agents["research-agent"].cap_for(task_id)
+    r = Receipt(task_id=task_id, agent="research-agent", prompt=prompt,
+                result=result,
+                work_hash=work_hash(**hash_kwargs(
+                    task_id=task_id, amount_xlm=amount, cap_xlm=cap,
+                    timestamp=created_at, prompt=prompt, result=result)),
+                payer="G" + "A" * 55, recipient=AGENT_WALLET,
+                amount_xlm=amount, cap_xlm=cap, owner=policy.owner,
+                policy=asdict(policy), tx_hash=tx_hash, network="testnet",
+                created_at=created_at)
+    r.save(tmp_path)
+    return r
 
 
-def test_cap_blocks_over_budget():
+# --------------------------------------------------------------- hashing
+def test_work_hash_binds_every_field():
+    base = work_hash(**hash_kwargs())
+    assert len(base) == 64  # full SHA-256, fits memo-hash
+    for field, value in [("result", "r!"), ("prompt", "p!"), ("task_id", "t2"),
+                        ("recipient", ROGUE_WALLET), ("amount_xlm", "2.5"),
+                        ("cap_xlm", "100.0"), ("timestamp", 1_700_000_001),
+                        ("agent", "other-agent")]:
+        assert work_hash(**hash_kwargs(**{field: value})) != base, field
+
+
+def test_no_delimiter_collision():
+    # Old scheme SHA256(prompt + "\n---\n" + result) collided for these pairs.
+    a = work_hash(**hash_kwargs(prompt="x\n---\ny", result="z"))
+    b = work_hash(**hash_kwargs(prompt="x", result="y\n---\nz"))
+    assert a != b
+
+
+# ---------------------------------------------------------------- policy
+def test_policy_signature_roundtrip_and_forgery():
+    policy = make_policy()
+    assert policy.verify_signature()
+    forged = Policy.from_dict(json.loads(json.dumps(asdict(policy))))
+    forged.agents["research-agent"].max_per_tx_xlm = "100.0"
+    assert not forged.verify_signature()
+    unsigned = Policy(owner=OWNER.public_key, agents=policy.agents)
+    assert not unsigned.verify_signature()
+
+
+def test_enforce_allows_within_policy(tmp_path):
+    cap = enforce_policy(make_policy(), agent="research-agent", task_id="t1",
+                         recipient=AGENT_WALLET, amount_xlm="5.0",
+                         receipts_dir=tmp_path)
+    assert cap == "5.0"
+    cap = enforce_policy(make_policy(), agent="research-agent",
+                         task_id="big-report", recipient=AGENT_WALLET,
+                         amount_xlm="10", receipts_dir=tmp_path)
+    assert cap == "20.0"  # exact-task cap overrides per-tx cap
+
+
+def test_enforce_blocks_over_budget_unknown_and_bad_amounts(tmp_path):
+    policy = make_policy()
     with pytest.raises(ValueError, match="over budget"):
-        check_cap(CAPS, "research-agent", "any-task", "5.0000001")
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="5.0000001",
+                       receipts_dir=tmp_path)
+    with pytest.raises(ValueError, match="no policy"):
+        enforce_policy(policy, agent="rogue", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="1",
+                       receipts_dir=tmp_path)
+    with pytest.raises(ValueError):
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="0",
+                       receipts_dir=tmp_path)
 
 
-def test_cap_blocks_unknown_agent_and_bad_amounts():
-    with pytest.raises(ValueError, match="no budget cap"):
-        check_cap(CAPS, "rogue-agent", "any-task", "1")
-    with pytest.raises(ValueError):
-        check_cap(CAPS, "research-agent", "any-task", "0")
-    with pytest.raises(ValueError):
-        check_cap(CAPS, "research-agent", "any-task", "not-a-number")
+def test_enforce_blocks_forged_policy(tmp_path):
+    forged = Policy.from_dict(json.loads(json.dumps(asdict(make_policy()))))
+    forged.agents["research-agent"].max_per_tx_xlm = "100.0"
+    with pytest.raises(ValueError, match="signature invalid"):
+        enforce_policy(forged, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="50",
+                       receipts_dir=tmp_path)
+
+
+def test_enforce_blocks_non_allowlisted_recipient(tmp_path):
+    with pytest.raises(ValueError, match="allowlist"):
+        enforce_policy(make_policy(), agent="research-agent", task_id="t1",
+                       recipient=ROGUE_WALLET, amount_xlm="1",
+                       receipts_dir=tmp_path)
+
+
+def test_enforce_blocks_replay_duplicate_task_id(tmp_path):
+    policy = make_policy()
+    make_receipt(policy, tmp_path, task_id="t1")
+    with pytest.raises(ValueError, match="duplicate task_id"):
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="1.5",
+                       receipts_dir=tmp_path)
+
+
+def test_enforce_blocks_cumulative_daily_cap(tmp_path):
+    policy = make_policy(daily="12.0")
+    make_receipt(policy, tmp_path, task_id="t1", amount="5.0", tx_hash="aa" * 32)
+    make_receipt(policy, tmp_path, task_id="t2", amount="5.0", tx_hash="bb" * 32)
+    # 10 already spent today; another 5 fits per-tx but breaks the daily cap.
+    with pytest.raises(ValueError, match="cumulative daily cap"):
+        enforce_policy(policy, agent="research-agent", task_id="t3",
+                       recipient=AGENT_WALLET, amount_xlm="5.0",
+                       receipts_dir=tmp_path)
+    # ...while 2.0 still fits exactly.
+    assert enforce_policy(policy, agent="research-agent", task_id="t3",
+                          recipient=AGENT_WALLET, amount_xlm="2.0",
+                          receipts_dir=tmp_path) == "5.0"
+
+
+# -------------------------------------------------------------- verifier
+def test_verify_offline_happy_path(tmp_path):
+    policy = make_policy()
+    r = make_receipt(policy, tmp_path)
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert v.ok, v.detail
+
+
+def test_verify_rejects_tampered_result(tmp_path):
+    policy = make_policy()
+    r = make_receipt(policy, tmp_path)
+    tampered = Receipt(**{**asdict(r), "result": "r!"})
+    v = verify_receipt(tampered, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["hash_matches_work"]
+
+
+def test_verify_rejects_forged_cap(tmp_path):
+    policy = make_policy()
+    r = make_receipt(policy, tmp_path)
+    forged_policy = copy.deepcopy(r.policy)
+    forged_policy["agents"]["research-agent"]["max_per_tx_xlm"] = "100.0"
+    forged = Receipt(**{**asdict(r), "policy": forged_policy, "cap_xlm": "100.0"})
+    v = verify_receipt(forged, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["policy_signature_valid"]
+
+
+def test_verify_rejects_swapped_owner_when_pinned(tmp_path):
+    # Attacker signs their own policy with their own key and swaps owner too.
+    attacker = Keypair.random()
+    evil = Policy(owner=attacker.public_key, agents={
+        "research-agent": AgentPolicy(max_per_tx_xlm="100.0",
+                                      daily_cap_xlm="1000.0",
+                                      allowed_recipients=[AGENT_WALLET])
+    }).sign(attacker.secret)
+    r = make_receipt(evil, tmp_path, amount="50.0")
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["policy_signature_valid"]
+
+
+def test_verify_rejects_replay_and_cumulative_breach(tmp_path):
+    policy = make_policy(daily="6.0")
+    first = make_receipt(policy, tmp_path, task_id="t1", amount="5.0",
+                         tx_hash="aa" * 32)
+    replay = make_receipt(policy, tmp_path, task_id="t1", amount="5.0",
+                          tx_hash="bb" * 32)
+    # Same task_id, different tx: the second receipt file overwrote the
+    # first (same filename), so write the first back under its own name.
+    (tmp_path / "t1-first.json").write_text(json.dumps(asdict(first)))
+    v = verify_receipt(replay, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok
+    assert not v.checks["task_id_unique"]
+    assert not v.checks["within_daily_cap"]  # 5 + 5 > 6 daily
 
 
 def test_receipt_roundtrip(tmp_path):
-    r = Receipt(task_id="t1", agent="a", prompt="p", result="r",
-                work_hash=work_hash("p", "r"), payer="G" + "A" * 55,
-                recipient="G" + "B" * 55, amount_xlm="1.5", cap_xlm="5.0",
-                tx_hash="ab" * 32, network="testnet", created_at=1)
-    assert Receipt.load(r.save(tmp_path)) == r
+    r = make_receipt(make_policy(), tmp_path)
+    assert Receipt.load(tmp_path / "t1.json") == r
 
 
+# ------------------------------------------------------------------ live
 @pytest.mark.skipif(os.environ.get("AGENT_RECEIPT_LIVE") != "1",
                     reason="set AGENT_RECEIPT_LIVE=1 for the live testnet test")
-def test_live_testnet_pay_verify_and_tamper():
+def test_live_testnet_pay_verify_and_attacks(tmp_path):
     payer, agent = Keypair.random(), Keypair.random()
     fund_testnet(payer.public_key)
     fund_testnet(agent.public_key)
+    policy = Policy(owner=OWNER.public_key, agents={
+        "research-agent": AgentPolicy(
+            max_per_tx_xlm="5.0", daily_cap_xlm="12.0",
+            allowed_recipients=[agent.public_key])}).sign(OWNER.secret)
     receipt = pay_for_work(
         payer_secret=payer.secret, recipient=agent.public_key,
         amount_xlm="1.5", prompt="prompt", result="result",
-        agent="research-agent", task_id="pytest-live", caps=CAPS,
-    )
-    assert verify_receipt(receipt).ok
-    tampered = Receipt(**{**receipt.__dict__, "result": "result!"})
-    verdict = verify_receipt(tampered)
+        agent="research-agent", task_id="pytest-live", policy=policy,
+        receipts_dir=tmp_path)
+    receipt.save(tmp_path)
+    assert verify_receipt(receipt, expected_owner=OWNER.public_key,
+                          receipts_dir=tmp_path).ok
+    tampered = Receipt(**{**asdict(receipt), "result": "result!"})
+    verdict = verify_receipt(tampered, expected_owner=OWNER.public_key,
+                             receipts_dir=tmp_path)
     assert not verdict.ok and not verdict.checks["hash_matches_work"]
+    with pytest.raises(ValueError, match="duplicate task_id"):
+        pay_for_work(payer_secret=payer.secret, recipient=agent.public_key,
+                     amount_xlm="1.5", prompt="prompt", result="result",
+                     agent="research-agent", task_id="pytest-live",
+                     policy=policy, receipts_dir=tmp_path)

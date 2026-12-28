@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """AgentReceipt: budget-capped agent payments on Stellar, bound to the work.
 
-An owner sets a budget cap per agent/task. When an agent finishes a task,
-the prompt+result are SHA-256 hashed and the payment is sent on Stellar
-with that hash as the transaction's memo-hash (Stellar memo-hash is exactly
-32 bytes, so the full SHA-256 fits). Anyone can later pull the transaction
-from Horizon and verify: hash matches the work, amount and recipient match
-the receipt, and the amount is within the owner's cap. Change one byte of
-the result and verification fails.
+An owner signs a spending policy (per-tx cap, daily cumulative cap, recipient
+allowlist) with their Ed25519 key. When an agent finishes a task, the work is
+bound into a canonical-JSON payload -- version, agent, task_id, recipient,
+amount, cap, timestamp, prompt, result -- SHA-256 hashed, and the payment is
+sent on Stellar with that hash as the transaction memo-hash (Stellar
+memo-hash is exactly 32 bytes, so the full SHA-256 fits).
+
+Anyone can later verify independently: recompute the hash, check the owner's
+signature on the embedded policy (pin the owner key out-of-band), confirm the
+cap/allowlist/cumulative limits from that signed policy, reject duplicate
+task_ids (replay), and pull the transaction from Horizon to confirm the
+memo-hash, payer, recipient and amount. Change one byte of the result, forge
+a bigger cap, or replay a task_id and verification fails.
 
 Testnet only by default. Secrets come from the environment, never the repo.
 """
@@ -15,13 +21,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import hashlib
 import json
 import os
 import sys
 import time
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -30,47 +38,118 @@ from stellar_sdk import Asset, HashMemo, Keypair, Network, Server, TransactionBu
 HORIZON_TESTNET = "https://horizon-testnet.stellar.org"
 FRIENDBOT = "https://friendbot.stellar.org"
 RECEIPTS_DIR = Path(os.environ.get("AGENT_RECEIPT_DIR", "receipts"))
+VERSION = 2
+
+
+def canonical_json(obj) -> bytes:
+    """Deterministic JSON encoding: sorted keys, tight separators, UTF-8.
+
+    The web verifier (docs/index.html) reproduces this byte-for-byte.
+    """
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def _amount(value: str) -> Decimal:
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError):
+        raise ValueError(f"invalid amount: {value!r}")
+    if amount <= 0:
+        raise ValueError("amount must be positive")
+    return amount
+
+
+# ----------------------------------------------------------------- policy
+@dataclass
+class AgentPolicy:
+    max_per_tx_xlm: str
+    daily_cap_xlm: str
+    allowed_recipients: list[str] = field(default_factory=list)
+    task_caps: dict[str, str] = field(default_factory=dict)  # task_id -> cap
+
+    def cap_for(self, task_id: str) -> str:
+        return self.task_caps.get(task_id, self.max_per_tx_xlm)
+
+
+@dataclass
+class Policy:
+    """Owner-signed spending policy. `signature` is Ed25519 over the
+    canonical JSON of every other field, base64-encoded."""
+    owner: str  # owner Stellar public key (G...)
+    agents: dict[str, AgentPolicy]
+    version: int = VERSION
+    signature: str = ""
+
+    def unsigned_dict(self) -> dict:
+        d = asdict(self)
+        d.pop("signature")
+        return d
+
+    def sign(self, owner_secret: str) -> "Policy":
+        kp = Keypair.from_secret(owner_secret)
+        if kp.public_key != self.owner:
+            raise ValueError("owner secret does not match policy owner")
+        self.signature = base64.b64encode(kp.sign(canonical_json(self.unsigned_dict()))).decode()
+        return self
+
+    def verify_signature(self) -> bool:
+        if not self.signature:
+            return False
+        try:
+            Keypair.from_public_key(self.owner).verify(
+                canonical_json(self.unsigned_dict()),
+                base64.b64decode(self.signature))
+            return True
+        except Exception:
+            return False
+
+    def agent_policy(self, agent: str) -> AgentPolicy:
+        try:
+            return self.agents[agent]
+        except KeyError:
+            raise ValueError(f"no policy for agent={agent!r}")
+
+    def save(self, path: str | Path) -> Path:
+        path = Path(path)
+        path.write_text(json.dumps(asdict(self), indent=2) + "\n")
+        return path
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Policy":
+        agents = {name: AgentPolicy(**ap) for name, ap in d["agents"].items()}
+        return cls(owner=d["owner"], agents=agents,
+                   version=d.get("version", VERSION), signature=d.get("signature", ""))
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Policy":
+        return cls.from_dict(json.loads(Path(path).read_text()))
 
 
 # ---------------------------------------------------------------- hashing
-def work_hash(prompt: str, result: str) -> str:
-    """SHA-256 hex digest binding a prompt to its result."""
-    payload = f"{prompt}\n---\n{result}".encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+def work_payload(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
+                 cap_xlm: str, timestamp: int, prompt: str, result: str) -> dict:
+    return {
+        "version": VERSION,
+        "agent": agent,
+        "task_id": task_id,
+        "recipient": recipient,
+        "amount_xlm": amount_xlm,
+        "cap_xlm": cap_xlm,
+        "timestamp": timestamp,
+        "prompt": prompt,
+        "result": result,
+    }
 
 
-# ------------------------------------------------------------------- caps
-@dataclass
-class Cap:
-    agent: str          # agent identifier (label, e.g. "research-agent")
-    task: str           # task identifier or "*" for any task
-    max_xlm: str        # decimal string, e.g. "5.0"
+def work_hash(**kwargs) -> str:
+    """SHA-256 of the canonical-JSON work payload (see work_payload).
 
-
-def load_caps(path: str | Path) -> list[Cap]:
-    data = json.loads(Path(path).read_text())
-    return [Cap(**row) for row in data]
-
-
-def check_cap(caps: list[Cap], agent: str, task: str, amount_xlm: str) -> Cap:
-    """Return the matching cap or raise ValueError if over budget / no cap."""
-    try:
-        amount = Decimal(amount_xlm)
-    except InvalidOperation:
-        raise ValueError(f"invalid amount: {amount_xlm!r}")
-    if amount <= 0:
-        raise ValueError("amount must be positive")
-    matches = [c for c in caps if c.agent == agent and c.task in (task, "*")]
-    if not matches:
-        raise ValueError(f"no budget cap defined for agent={agent!r} task={task!r}")
-    # Most specific (exact task) cap wins over wildcard.
-    cap = next((c for c in matches if c.task == task), matches[0])
-    if amount > Decimal(cap.max_xlm):
-        raise ValueError(
-            f"over budget: {amount} XLM exceeds cap {cap.max_xlm} XLM "
-            f"for agent={agent!r} task={task!r}"
-        )
-    return cap
+    Binding agent/task/recipient/amount/cap/timestamp into the hash kills
+    delimiter collisions (prompt/result boundary shifting) and makes a
+    receipt non-transferable to another task, recipient or amount.
+    """
+    return hashlib.sha256(canonical_json(work_payload(**kwargs))).hexdigest()
 
 
 # ---------------------------------------------------------------- receipt
@@ -85,9 +164,21 @@ class Receipt:
     recipient: str
     amount_xlm: str
     cap_xlm: str
+    owner: str
+    policy: dict          # full signed policy, embedded for verification
     tx_hash: str
     network: str
-    created_at: int
+    created_at: int       # unix seconds; also the hash payload timestamp
+    version: int = VERSION
+
+    def payload(self) -> dict:
+        return work_payload(agent=self.agent, task_id=self.task_id,
+                            recipient=self.recipient, amount_xlm=self.amount_xlm,
+                            cap_xlm=self.cap_xlm, timestamp=self.created_at,
+                            prompt=self.prompt, result=self.result)
+
+    def recomputed_hash(self) -> str:
+        return hashlib.sha256(canonical_json(self.payload())).hexdigest()
 
     def save(self, directory: Path = RECEIPTS_DIR) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
@@ -100,10 +191,65 @@ class Receipt:
         return cls(**json.loads(Path(path).read_text()))
 
 
+def _scan_receipts(directory: Path) -> list[Receipt]:
+    """All parseable v2 receipts in a directory (legacy/foreign files skipped)."""
+    out = []
+    if directory and Path(directory).exists():
+        for path in sorted(Path(directory).glob("*.json")):
+            try:
+                r = Receipt.load(path)
+                if r.version == VERSION:
+                    out.append(r)
+            except Exception:
+                continue
+    return out
+
+
+def _utc_day(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+def spent_on_day(receipts: list[Receipt], agent: str, day: str,
+                 exclude_tx: str = "") -> Decimal:
+    return sum((Decimal(r.amount_xlm) for r in receipts
+                if r.agent == agent and _utc_day(r.created_at) == day
+                and r.tx_hash != exclude_tx), Decimal("0"))
+
+
+def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
+                   amount_xlm: str, receipts_dir: Path | None = RECEIPTS_DIR,
+                   now: int | None = None) -> str:
+    """All pre-signing checks. Returns the applicable per-tx cap.
+
+    Raises ValueError on: bad/forged policy signature, unknown agent,
+    recipient not allowlisted, amount over per-tx cap, cumulative daily
+    cap exceeded, or duplicate task_id (replay).
+    """
+    if not policy.verify_signature():
+        raise ValueError("policy signature invalid (forged or unsigned policy)")
+    ap = policy.agent_policy(agent)
+    amount = _amount(amount_xlm)
+    if ap.allowed_recipients and recipient not in ap.allowed_recipients:
+        raise ValueError(f"recipient {recipient} not in allowlist for agent={agent!r}")
+    cap = ap.cap_for(task_id)
+    if amount > Decimal(cap):
+        raise ValueError(f"over budget: {amount} XLM exceeds cap {cap} XLM "
+                         f"for agent={agent!r} task={task_id!r}")
+    existing = _scan_receipts(receipts_dir) if receipts_dir else []
+    if any(r.task_id == task_id for r in existing):
+        raise ValueError(f"duplicate task_id {task_id!r}: already paid (replay rejected)")
+    day = _utc_day(now if now is not None else int(time.time()))
+    already = spent_on_day(existing, agent, day)
+    if already + amount > Decimal(ap.daily_cap_xlm):
+        raise ValueError(
+            f"cumulative daily cap exceeded: {already} + {amount} XLM "
+            f"> daily cap {ap.daily_cap_xlm} XLM for agent={agent!r} on {day}")
+    return cap
+
+
 # ------------------------------------------------------------------ chain
 def _server(horizon_url: str) -> Server:
     server = Server(horizon_url)
-    # Fail fast and let our own same-envelope retry handle transient stalls.
     server._client.num_retries = 0
     server._client.post_timeout = 15
     server._client.request_timeout = 15
@@ -113,7 +259,7 @@ def _server(horizon_url: str) -> Server:
 def fund_testnet(public_key: str) -> None:
     """Fund a testnet account via Friendbot (testnet XLM has no value)."""
     url = f"{FRIENDBOT}/?addr={public_key}"
-    req = urllib.request.Request(url, headers={"User-Agent": "agent-receipt/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "agent-receipt/2.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         resp.read()
 
@@ -126,21 +272,24 @@ def pay_for_work(
     result: str,
     agent: str,
     task_id: str,
-    caps: list[Cap],
+    policy: Policy,
+    receipts_dir: Path | None = RECEIPTS_DIR,
     horizon_url: str = HORIZON_TESTNET,
 ) -> Receipt:
-    """Check the cap, then pay on Stellar with memo-hash = SHA-256(work)."""
-    cap = check_cap(caps, agent, task_id, amount_xlm)
-    digest = work_hash(prompt, result)
+    """Enforce the signed policy, then pay with memo-hash = SHA-256(payload)."""
+    now = int(time.time())
+    cap = enforce_policy(policy, agent=agent, task_id=task_id, recipient=recipient,
+                         amount_xlm=amount_xlm, receipts_dir=receipts_dir, now=now)
+    digest = work_hash(agent=agent, task_id=task_id, recipient=recipient,
+                       amount_xlm=amount_xlm, cap_xlm=cap, timestamp=now,
+                       prompt=prompt, result=result)
     payer = Keypair.from_secret(payer_secret)
     server = _server(horizon_url)
     account = server.load_account(payer.public_key)
     tx = (
-        TransactionBuilder(
-            source_account=account,
-            network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
-            base_fee=100,
-        )
+        TransactionBuilder(source_account=account,
+                           network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
+                           base_fee=100)
         .append_payment_op(destination=recipient, asset=Asset.native(), amount=amount_xlm)
         .add_memo(HashMemo(bytes.fromhex(digest)))
         .set_timeout(60)
@@ -148,8 +297,7 @@ def pay_for_work(
     )
     tx.sign(payer)
     # Resubmitting the same signed envelope is safe: same sequence number,
-    # so Horizon can never apply it twice. Retry transient network timeouts,
-    # checking first whether the tx already landed.
+    # so Horizon can never apply it twice.
     tx_hash = tx.hash_hex()
     response = None
     for attempt in range(4):
@@ -168,18 +316,11 @@ def pay_for_work(
                 raise
             time.sleep(3)
     return Receipt(
-        task_id=task_id,
-        agent=agent,
-        prompt=prompt,
-        result=result,
-        work_hash=digest,
-        payer=payer.public_key,
-        recipient=recipient,
-        amount_xlm=amount_xlm,
-        cap_xlm=cap.max_xlm,
-        tx_hash=response["hash"],
-        network="testnet",
-        created_at=int(time.time()),
+        task_id=task_id, agent=agent, prompt=prompt, result=result,
+        work_hash=digest, payer=payer.public_key, recipient=recipient,
+        amount_xlm=amount_xlm, cap_xlm=cap, owner=policy.owner,
+        policy=asdict(policy), tx_hash=response["hash"], network="testnet",
+        created_at=now,
     )
 
 
@@ -190,121 +331,220 @@ class Verification:
     detail: str = ""
 
 
-def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET) -> Verification:
-    """Independently verify a receipt against Horizon. No trust in the payer."""
+def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
+                   expected_owner: str | None = None,
+                   receipts_dir: Path | None = RECEIPTS_DIR,
+                   check_chain: bool = True) -> Verification:
+    """Independently verify a receipt. No trust in the payer.
+
+    Pin `expected_owner` out-of-band: the embedded policy is checked against
+    that key, so a payer cannot swap in their own owner+policy pair.
+    """
     checks: dict[str, bool] = {}
-    # 1. The work still hashes to the claimed digest (tamper detection).
-    checks["hash_matches_work"] = work_hash(receipt.prompt, receipt.result) == receipt.work_hash
-    # 2. Amount is within the owner's cap recorded in the receipt.
-    checks["within_cap"] = Decimal(receipt.amount_xlm) <= Decimal(receipt.cap_xlm)
-    # 3. The on-chain tx exists, carries the hash as memo-hash, and pays the
-    #    claimed recipient the claimed amount from the claimed payer.
-    server = _server(horizon_url)
+    # 1. Work payload still hashes to the claimed digest (tamper detection).
+    checks["hash_matches_work"] = receipt.recomputed_hash() == receipt.work_hash
+    # 2. Embedded policy carries a valid owner signature, owner matches the
+    #    receipt, and (if pinned) the expected owner.
     try:
-        tx = server.transactions().transaction(receipt.tx_hash).call()
-        ops = server.operations().for_transaction(receipt.tx_hash).call()["_embedded"]["records"]
-    except Exception as exc:  # tx not found / Horizon error
-        return Verification(False, checks, f"horizon lookup failed: {exc}")
-    # Horizon returns hash memos base64-encoded; decode before comparing.
-    memo_hex = ""
-    if tx.get("memo_type") == "hash" and tx.get("memo"):
+        policy = Policy.from_dict(receipt.policy)
+        ap = policy.agents.get(receipt.agent)
+    except Exception:
+        policy, ap = None, None
+    checks["policy_signature_valid"] = bool(
+        policy and policy.verify_signature() and policy.owner == receipt.owner
+        and (expected_owner is None or policy.owner == expected_owner))
+    # 3. Cap in the receipt is exactly the signed policy's cap, amount within.
+    checks["within_signed_cap"] = bool(
+        ap and receipt.cap_xlm == ap.cap_for(receipt.task_id)
+        and Decimal(receipt.amount_xlm) <= Decimal(receipt.cap_xlm))
+    # 4. Recipient is on the signed allowlist.
+    checks["recipient_allowlisted"] = bool(
+        ap and (not ap.allowed_recipients
+                or receipt.recipient in ap.allowed_recipients))
+    # 5. Replay + cumulative: no other receipt reuses this task_id, and the
+    #    agent's total that UTC day stays within the signed daily cap.
+    others = [r for r in _scan_receipts(receipts_dir)
+              if r.tx_hash != receipt.tx_hash] if receipts_dir else []
+    checks["task_id_unique"] = not any(r.task_id == receipt.task_id for r in others)
+    if ap:
+        total = spent_on_day(others, receipt.agent, _utc_day(receipt.created_at)) \
+            + Decimal(receipt.amount_xlm)
+        checks["within_daily_cap"] = total <= Decimal(ap.daily_cap_xlm)
+    else:
+        checks["within_daily_cap"] = False
+    if check_chain:
+        # 6. On-chain tx carries the hash as memo-hash and pays as claimed.
+        server = _server(horizon_url)
         try:
-            memo_hex = base64.b64decode(tx["memo"]).hex()
-        except Exception:
-            memo_hex = ""
-    checks["memo_hash_matches"] = memo_hex == receipt.work_hash
-    payments = [op for op in ops if op.get("type") == "payment"]
-    checks["payment_matches"] = any(
-        op.get("from") == receipt.payer
-        and op.get("to") == receipt.recipient
-        and Decimal(op.get("amount", "0")) == Decimal(receipt.amount_xlm)
-        and op.get("asset_type") == "native"
-        for op in payments
-    )
+            tx = server.transactions().transaction(receipt.tx_hash).call()
+            ops = server.operations().for_transaction(receipt.tx_hash).call()["_embedded"]["records"]
+        except Exception as exc:
+            return Verification(False, checks, f"horizon lookup failed: {exc}")
+        memo_hex = ""
+        if tx.get("memo_type") == "hash" and tx.get("memo"):
+            try:
+                memo_hex = base64.b64decode(tx["memo"]).hex()
+            except Exception:
+                memo_hex = ""
+        checks["memo_hash_matches"] = memo_hex == receipt.work_hash
+        payments = [op for op in ops if op.get("type") == "payment"]
+        checks["payment_matches"] = any(
+            op.get("from") == receipt.payer
+            and op.get("to") == receipt.recipient
+            and Decimal(op.get("amount", "0")) == Decimal(receipt.amount_xlm)
+            and op.get("asset_type") == "native"
+            for op in payments)
     ok = all(checks.values())
     failed = [name for name, passed in checks.items() if not passed]
     return Verification(ok, checks, "" if ok else f"failed: {', '.join(failed)}")
 
 
+# ----------------------------------------------------------- agent wrapper
+def receipted_task(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
+                   policy: Policy, payer_secret: str,
+                   receipts_dir: Path | None = RECEIPTS_DIR):
+    """Decorator: run a task function(prompt)->result, pay for it under the
+    signed policy, save the receipt, and return (result, receipt).
+
+        @receipted_task(agent="research-agent", task_id="report-1",
+                        recipient=AGENT_WALLET, amount_xlm="1.5",
+                        policy=policy, payer_secret=os.environ["..."])
+        def summarize(prompt): ...
+    """
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(prompt: str):
+            result = fn(prompt)
+            receipt = pay_for_work(
+                payer_secret=payer_secret, recipient=recipient,
+                amount_xlm=amount_xlm, prompt=prompt, result=result,
+                agent=agent, task_id=task_id, policy=policy,
+                receipts_dir=receipts_dir)
+            if receipts_dir:
+                receipt.save(receipts_dir)
+            return result, receipt
+        return wrapper
+    return decorator
+
+
 # -------------------------------------------------------------------- CLI
+def _demo_policy(owner: Keypair, agent_wallet: str) -> Policy:
+    return Policy(owner=owner.public_key, agents={
+        "research-agent": AgentPolicy(
+            max_per_tx_xlm="5.0", daily_cap_xlm="12.0",
+            allowed_recipients=[agent_wallet],
+            task_caps={"big-report": "20.0"})}).sign(owner.secret)
+
+
 def cmd_demo(_args: argparse.Namespace) -> int:
-    """One-command demo: fresh testnet accounts, capped pay, verify, tamper."""
+    """One-command demo: signed policy, capped pay, verify, attack tests."""
     print("== AgentReceipt demo (Stellar testnet, no real funds) ==")
-    payer, agent_wallet = Keypair.random(), Keypair.random()
+    owner, payer, agent_wallet = Keypair.random(), Keypair.random(), Keypair.random()
+    print(f"owner   {owner.public_key}")
     print(f"payer   {payer.public_key}")
     print(f"agent   {agent_wallet.public_key}")
-    print("funding both via Friendbot...")
+    print("funding payer + agent via Friendbot...")
     fund_testnet(payer.public_key)
     fund_testnet(agent_wallet.public_key)
 
-    caps = [Cap(agent="research-agent", task="*", max_xlm="5.0")]
+    policy = _demo_policy(owner, agent_wallet.public_key)
+    print("\npolicy: research-agent <= 5.0 XLM/tx, <= 12.0 XLM/day, "
+          "allowlist = agent wallet only (owner-signed)")
     prompt = "Summarize why agent payments need receipts."
     result = "Payments without work-bound receipts cannot be audited after the fact."
-    print(f"\ncap: research-agent <= 5.0 XLM per task; paying 1.5 XLM")
     receipt = pay_for_work(
-        payer_secret=payer.secret,
-        recipient=agent_wallet.public_key,
-        amount_xlm="1.5",
-        prompt=prompt,
-        result=result,
-        agent="research-agent",
-        task_id=f"demo-{int(time.time())}",
-        caps=caps,
-    )
+        payer_secret=payer.secret, recipient=agent_wallet.public_key,
+        amount_xlm="1.5", prompt=prompt, result=result,
+        agent="research-agent", task_id=f"demo-{int(time.time())}", policy=policy)
     path = receipt.save()
     print(f"work hash  {receipt.work_hash}")
     print(f"tx hash    {receipt.tx_hash}")
     print(f"explorer   https://stellar.expert/explorer/testnet/tx/{receipt.tx_hash}")
     print(f"receipt    {path}")
 
-    print("\nverifying against Horizon (independent check)...")
-    verdict = verify_receipt(receipt)
+    print("\nverifying against Horizon (owner pinned)...")
+    verdict = verify_receipt(receipt, expected_owner=owner.public_key)
     for name, passed in verdict.checks.items():
         print(f"  {'PASS' if passed else 'FAIL'}  {name}")
     print(f"  => {'VERIFIED' if verdict.ok else 'REJECTED: ' + verdict.detail}")
 
-    print("\ntamper test: change one byte of the result and re-verify...")
+    attacks = []
+    print("\nattack 1: change one byte of the result...")
     tampered = Receipt(**{**asdict(receipt), "result": result[:-1] + "!"})
-    verdict2 = verify_receipt(tampered)
-    print(f"  => {'VERIFIED (BUG!)' if verdict2.ok else 'REJECTED as expected: ' + verdict2.detail}")
+    v = verify_receipt(tampered, expected_owner=owner.public_key)
+    attacks.append(not v.ok)
+    print(f"  => {'REJECTED as expected: ' + v.detail if not v.ok else 'VERIFIED (BUG!)'}")
 
-    print("\nover-budget test: try paying 10 XLM against the 5 XLM cap...")
+    print("attack 2: forge a bigger cap in the embedded policy...")
+    forged_policy = json.loads(json.dumps(receipt.policy))
+    forged_policy["agents"]["research-agent"]["max_per_tx_xlm"] = "100.0"
+    forged = Receipt(**{**asdict(receipt), "policy": forged_policy, "cap_xlm": "100.0"})
+    v = verify_receipt(forged, expected_owner=owner.public_key)
+    attacks.append(not v.ok and not v.checks["policy_signature_valid"])
+    print(f"  => {'REJECTED as expected: ' + v.detail if not v.ok else 'VERIFIED (BUG!)'}")
+
+    print("attack 3: replay the same task_id...")
     try:
-        pay_for_work(
-            payer_secret=payer.secret,
-            recipient=agent_wallet.public_key,
-            amount_xlm="10",
-            prompt=prompt,
-            result=result,
-            agent="research-agent",
-            task_id="demo-over-budget",
-            caps=caps,
-        )
-        print("  => PAID (BUG!)")
+        pay_for_work(payer_secret=payer.secret, recipient=agent_wallet.public_key,
+                     amount_xlm="1.5", prompt=prompt, result=result,
+                     agent="research-agent", task_id=receipt.task_id, policy=policy)
+        attacks.append(False)
+        print("  => PAID AGAIN (BUG!)")
     except ValueError as exc:
+        attacks.append(True)
         print(f"  => blocked before signing: {exc}")
 
-    ok = verdict.ok and not verdict2.ok
+    print("attack 4: pay a non-allowlisted recipient...")
+    try:
+        pay_for_work(payer_secret=payer.secret, recipient=Keypair.random().public_key,
+                     amount_xlm="1.0", prompt=prompt, result=result,
+                     agent="research-agent", task_id=f"demo-rogue-{int(time.time())}",
+                     policy=policy)
+        attacks.append(False)
+        print("  => PAID (BUG!)")
+    except ValueError as exc:
+        attacks.append(True)
+        print(f"  => blocked before signing: {exc}")
+
+    print("attack 5: over-budget 10 XLM against the 5 XLM cap...")
+    try:
+        pay_for_work(payer_secret=payer.secret, recipient=agent_wallet.public_key,
+                     amount_xlm="10", prompt=prompt, result=result,
+                     agent="research-agent", task_id=f"demo-over-{int(time.time())}",
+                     policy=policy)
+        attacks.append(False)
+        print("  => PAID (BUG!)")
+    except ValueError as exc:
+        attacks.append(True)
+        print(f"  => blocked before signing: {exc}")
+
+    ok = verdict.ok and all(attacks)
     print(f"\n{'DEMO OK' if ok else 'DEMO FAILED'}")
     return 0 if ok else 1
+
+
+def cmd_sign_policy(args: argparse.Namespace) -> int:
+    secret = os.environ.get("AGENT_RECEIPT_OWNER_SECRET")
+    if not secret:
+        print("set AGENT_RECEIPT_OWNER_SECRET (owner secret) in the environment",
+              file=sys.stderr)
+        return 2
+    policy = Policy.load(args.policy).sign(secret)
+    policy.save(args.policy)
+    print(f"signed policy for owner {policy.owner}: {args.policy}")
+    return 0
 
 
 def cmd_pay(args: argparse.Namespace) -> int:
     secret = os.environ.get("AGENT_RECEIPT_SECRET")
     if not secret:
-        print("set AGENT_RECEIPT_SECRET (testnet payer secret) in the environment", file=sys.stderr)
+        print("set AGENT_RECEIPT_SECRET (testnet payer secret) in the environment",
+              file=sys.stderr)
         return 2
-    caps = load_caps(args.caps)
     receipt = pay_for_work(
-        payer_secret=secret,
-        recipient=args.recipient,
-        amount_xlm=args.amount,
-        prompt=args.prompt,
-        result=args.result,
-        agent=args.agent,
-        task_id=args.task,
-        caps=caps,
-    )
+        payer_secret=secret, recipient=args.recipient, amount_xlm=args.amount,
+        prompt=args.prompt, result=args.result, agent=args.agent,
+        task_id=args.task, policy=Policy.load(args.policy))
     path = receipt.save()
     print(f"paid {receipt.amount_xlm} XLM  tx={receipt.tx_hash}  receipt={path}")
     return 0
@@ -312,7 +552,7 @@ def cmd_pay(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     receipt = Receipt.load(args.receipt)
-    verdict = verify_receipt(receipt)
+    verdict = verify_receipt(receipt, expected_owner=args.owner)
     for name, passed in verdict.checks.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}")
     print("VERIFIED" if verdict.ok else f"REJECTED: {verdict.detail}")
@@ -320,21 +560,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_list(_args: argparse.Namespace) -> int:
-    if not RECEIPTS_DIR.exists():
+    receipts = _scan_receipts(RECEIPTS_DIR)
+    if not receipts:
         print("no receipts yet")
         return 0
-    for path in sorted(RECEIPTS_DIR.glob("*.json")):
-        r = Receipt.load(path)
-        print(f"{r.task_id}  agent={r.agent}  {r.amount_xlm} XLM (cap {r.cap_xlm})  tx={r.tx_hash[:16]}...")
+    for r in receipts:
+        print(f"{r.task_id}  agent={r.agent}  {r.amount_xlm} XLM (cap {r.cap_xlm})  "
+              f"tx={r.tx_hash[:16]}...")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-receipt", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("demo", help="full testnet demo: fund, capped pay, verify, tamper")
-    p = sub.add_parser("pay", help="pay an agent for completed work (cap-checked)")
-    p.add_argument("--caps", default="caps.json")
+    sub.add_parser("demo", help="full testnet demo: signed policy, pay, verify, attacks")
+    s = sub.add_parser("sign-policy", help="sign policy.json with AGENT_RECEIPT_OWNER_SECRET")
+    s.add_argument("--policy", default="policy.json")
+    p = sub.add_parser("pay", help="pay an agent for completed work (policy-enforced)")
+    p.add_argument("--policy", default="policy.json")
     p.add_argument("--agent", required=True)
     p.add_argument("--task", required=True)
     p.add_argument("--recipient", required=True, help="agent Stellar public key")
@@ -343,9 +586,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--result", required=True)
     v = sub.add_parser("verify", help="verify a receipt bundle against Horizon")
     v.add_argument("receipt")
+    v.add_argument("--owner", default=None,
+                   help="pin the expected owner public key (recommended)")
     sub.add_parser("list", help="list saved receipts")
     args = parser.parse_args(argv)
-    return {"demo": cmd_demo, "pay": cmd_pay, "verify": cmd_verify, "list": cmd_list}[args.command](args)
+    return {"demo": cmd_demo, "sign-policy": cmd_sign_policy, "pay": cmd_pay,
+            "verify": cmd_verify, "list": cmd_list}[args.command](args)
 
 
 if __name__ == "__main__":

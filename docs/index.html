@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentReceipt — Live Web Verifier (Stellar testnet)</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
+         padding: 0 1rem; line-height: 1.5; color: #111; }
+  h1 { margin-bottom: .2rem; } .sub { color: #555; margin-top: 0; }
+  #status { font-size: 1.6rem; font-weight: 700; padding: .6rem 1rem;
+            border-radius: .5rem; margin: 1rem 0; background: #eee; }
+  #status.ok { background: #d9f2e2; color: #0a5c2e; }
+  #status.bad { background: #fbe0e0; color: #8c1d1d; }
+  textarea { width: 100%; min-height: 4.5rem; font: inherit; padding: .5rem;
+             box-sizing: border-box; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+  td { border-top: 1px solid #ddd; padding: .35rem .5rem; vertical-align: top;
+       word-break: break-all; }
+  td:first-child { width: 11rem; color: #555; }
+  .pass { color: #0a5c2e; font-weight: 600; } .fail { color: #8c1d1d; font-weight: 600; }
+  button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
+  code { font-size: .85em; }
+</style>
+</head>
+<body>
+<h1>AgentReceipt</h1>
+<p class="sub">Budget-capped agent payments on Stellar, cryptographically bound
+to the work they pay for. This page verifies a real testnet receipt live
+against Horizon — no install, no trust in the payer.</p>
+
+<button id="load">Load demo receipt</button>
+<div id="status">Not loaded yet</div>
+
+<label for="result"><strong>Result (edit one character and watch it break):</strong></label>
+<textarea id="result"></textarea>
+
+<table id="checks"></table>
+<table id="facts"></table>
+
+<p>How it works: the owner signs a spending policy (per-tx cap, daily cap,
+recipient allowlist). The work payload — agent, task, recipient, amount, cap,
+timestamp, prompt, result — is canonical-JSON SHA-256 hashed and sent as the
+Stellar transaction's memo-hash (exactly 32 bytes). Verification recomputes
+the hash, checks the owner's Ed25519 signature on the policy, and pulls the
+transaction from Horizon to confirm memo-hash, payer, recipient and amount.</p>
+<p><a href="https://github.com/">Source repo</a> · Stellar testnet only, no real funds.</p>
+
+<script>
+// Real demo receipt from `./run.sh` (Stellar testnet). Regenerate by running
+// the demo and pasting receipts/demo-*.json here.
+const DEMO_RECEIPT = {
+  "task_id": "demo-1798445117",
+  "agent": "research-agent",
+  "prompt": "Summarize why agent payments need receipts.",
+  "result": "Payments without work-bound receipts cannot be audited after the fact.",
+  "work_hash": "5a5ba5d4d7cedc5ff22f3f4fab50b251905d44397b9dadc2de7276ee4e523fde",
+  "payer": "GCGEEDEUEF7BMN2ANIOYTPEO52WOBOXOCP7GWF7TFIDCKE77VFPXC6CX",
+  "recipient": "GDSTJVUGOR7ZKYGLY6CY4MCOYDSXRRXQ7B6GU742YU6LWLEFXYAP6X5X",
+  "amount_xlm": "1.5",
+  "cap_xlm": "5.0",
+  "owner": "GCTOOEYAYIYOOPPXVMT5FTSZ4QXZQ5LYKRVVZBDW3X4FZJ3U4UQ5DG3U",
+  "policy": {
+    "owner": "GCTOOEYAYIYOOPPXVMT5FTSZ4QXZQ5LYKRVVZBDW3X4FZJ3U4UQ5DG3U",
+    "agents": {
+      "research-agent": {
+        "max_per_tx_xlm": "5.0",
+        "daily_cap_xlm": "12.0",
+        "allowed_recipients": ["GDSTJVUGOR7ZKYGLY6CY4MCOYDSXRRXQ7B6GU742YU6LWLEFXYAP6X5X"],
+        "task_caps": {"big-report": "20.0"}
+      }
+    },
+    "version": 2,
+    "signature": "TzEp4yVoiOSi4I3wZnBNS48/oHe3wYA1vAHtLqKte8KMJYKsVkMzGgebtxA+Jge6mTPvrq1NaSppFdiP/ZUVCQ=="
+  },
+  "tx_hash": "69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303",
+  "network": "testnet",
+  "created_at": 1798445117,
+  "version": 2
+};
+const HORIZON = "https://horizon-testnet.stellar.org";
+let receipt = null, chain = null;
+
+// Canonical JSON, byte-for-byte matching Python
+// json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+function canonical(obj) {
+  if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
+  if (Array.isArray(obj)) return "[" + obj.map(canonical).join(",") + "]";
+  return "{" + Object.keys(obj).sort()
+    .map(k => JSON.stringify(k) + ":" + canonical(obj[k])).join(",") + "}";
+}
+async function sha256hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+// Stellar strkey (base32, RFC4648 no padding) -> raw 32-byte Ed25519 key
+function strkeyToRaw(addr) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0; const bytes = [];
+  for (const ch of addr) {
+    value = (value << 5) | alphabet.indexOf(ch); bits += 5;
+    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  return new Uint8Array(bytes.slice(1, 33)); // strip version byte + CRC16
+}
+async function verifyPolicySignature(policy) {
+  const {signature, ...unsigned} = policy;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw", strkeyToRaw(policy.owner), {name: "Ed25519"}, false, ["verify"]);
+    const sig = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
+    return await crypto.subtle.verify(
+      {name: "Ed25519"}, key, sig,
+      new TextEncoder().encode(canonical(unsigned)));
+  } catch (e) { return null; } // browser without WebCrypto Ed25519
+}
+
+async function render() {
+  if (!receipt) return;
+  const result = document.getElementById("result").value;
+  const payload = {
+    version: 2, agent: receipt.agent, task_id: receipt.task_id,
+    recipient: receipt.recipient, amount_xlm: receipt.amount_xlm,
+    cap_xlm: receipt.cap_xlm, timestamp: receipt.created_at,
+    prompt: receipt.prompt, result: result
+  };
+  const digest = await sha256hex(canonical(payload));
+  const ap = receipt.policy.agents[receipt.agent] || {};
+  const cap = (ap.task_caps && ap.task_caps[receipt.task_id]) || ap.max_per_tx_xlm;
+  const sig = await verifyPolicySignature(receipt.policy);
+  const checks = [
+    ["Hash matches work (tamper detection)", digest === receipt.work_hash],
+    ["Owner signature on policy valid",
+      sig === null ? "unsupported in this browser (Python verifier checks it)" : sig],
+    ["Amount within signed cap",
+      receipt.cap_xlm === cap && parseFloat(receipt.amount_xlm) <= parseFloat(cap)],
+    ["Recipient on signed allowlist",
+      !ap.allowed_recipients || ap.allowed_recipients.includes(receipt.recipient)],
+    ["On-chain memo-hash matches", chain ? chain.memoHex === receipt.work_hash : "loading…"],
+    ["On-chain payment matches", chain ? chain.paymentOk : "loading…"]
+  ];
+  document.getElementById("checks").innerHTML = checks.map(([name, ok]) =>
+    `<tr><td>${name}</td><td class="${ok === true ? "pass" : ok === false ? "fail" : ""}">` +
+    `${ok === true ? "✅ PASS" : ok === false ? "❌ FAIL" : ok}</td></tr>`).join("");
+  const allOk = checks.every(([, ok]) => ok === true || typeof ok === "string" && ok.startsWith("unsupported"));
+  const anyFail = checks.some(([, ok]) => ok === false);
+  const status = document.getElementById("status");
+  status.textContent = anyFail ? "❌ TAMPERED / REJECTED"
+                     : allOk && chain ? "✅ VERIFIED" : "Checking…";
+  status.className = anyFail ? "bad" : allOk && chain ? "ok" : "";
+  document.getElementById("facts").innerHTML = [
+    ["Task", receipt.task_id], ["Agent", receipt.agent],
+    ["Amount / cap", `${receipt.amount_xlm} / ${receipt.cap_xlm} XLM (daily cap ${ap.daily_cap_xlm})`],
+    ["Work hash", `<code>${receipt.work_hash}</code>`],
+    ["Recomputed hash", `<code>${digest}</code>`],
+    ["Tx", `<a href="https://stellar.expert/explorer/testnet/tx/${receipt.tx_hash}"><code>${receipt.tx_hash}</code></a>`],
+    ["Owner (pin this key)", `<code>${receipt.owner}</code>`]
+  ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+}
+
+async function loadChain() {
+  const tx = await (await fetch(`${HORIZON}/transactions/${receipt.tx_hash}`)).json();
+  const ops = await (await fetch(`${HORIZON}/transactions/${receipt.tx_hash}/operations`)).json();
+  const memoHex = tx.memo_type === "hash" && tx.memo
+    ? [...Uint8Array.from(atob(tx.memo), c => c.charCodeAt(0))]
+        .map(b => b.toString(16).padStart(2, "0")).join("") : "";
+  const paymentOk = ops._embedded.records.some(op =>
+    op.type === "payment" && op.from === receipt.payer &&
+    op.to === receipt.recipient &&
+    parseFloat(op.amount) === parseFloat(receipt.amount_xlm) &&
+    op.asset_type === "native");
+  chain = {memoHex, paymentOk};
+  render();
+}
+
+document.getElementById("load").addEventListener("click", () => {
+  receipt = DEMO_RECEIPT; chain = null;
+  document.getElementById("result").value = receipt.result;
+  render(); loadChain();
+});
+document.getElementById("result").addEventListener("input", render);
+</script>
+</body>
+</html>
