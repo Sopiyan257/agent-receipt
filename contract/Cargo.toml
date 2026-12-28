@@ -1,0 +1,25 @@
+[package]
+name = "spending-cap"
+version = "0.1.0"
+edition = "2021"
+description = "AgentReceipt: on-chain per-transaction and daily spending caps for an AI agent, bound to a work hash"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soroban-sdk = "30"
+
+[dev-dependencies]
+soroban-sdk = { version = "30", features = ["testutils"] }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

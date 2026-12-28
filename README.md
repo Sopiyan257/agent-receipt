@@ -14,6 +14,12 @@ Built for Stellar Hacks: Full Orbit. Runs on Stellar **testnet** (no real funds)
 - **Testnet proof:** tx
   [`69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303`](https://stellar.expert/explorer/testnet/tx/69731646e3a22c72a089c51f96fcefbc00342b18a3c71a12ac94f8277e14d303)
   — 1.5 XLM, memo-hash `5a5ba5d4…523fde` = SHA-256 of the canonical work payload.
+- **Soroban spending-cap contract (on-chain enforcement):**
+  [`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`](https://stellar.expert/explorer/testnet/contract/CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R)
+  — agent paid 1.5 XLM through it in tx
+  [`61279704…2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07);
+  a 10 XLM attempt was rejected on-chain (`ExceedsPerTxCap`). See
+  [`contract/README.md`](contract/README.md).
 
 ## The problem
 
@@ -29,9 +35,8 @@ reference can be swapped; a cap recorded in an unsigned file can be forged.
 Stellar is built for exactly this: payments settle in ~5 seconds for a
 fraction of a cent, the native **memo-hash field is exactly 32 bytes** — a
 full SHA-256 fits with no truncation and no off-chain reference scheme — and
-Horizon gives anyone a public, independent verification path. Soroban
-contracts are the natural home for on-chain spending-cap enforcement (see
-Limitations / roadmap).
+Horizon gives anyone a public, independent verification path, and Soroban
+contracts enforce the spending cap on-chain (deployed — see below).
 
 ## How it works
 
@@ -119,6 +124,24 @@ result, receipt = summarize("...")   # work done, paid, receipt saved
 
 See `example_agent.py`.
 
+## On-chain enforcement (Soroban)
+
+The Python policy layer makes violations *detectable*; the Soroban contract
+in [`contract/`](contract/) makes them *impossible* for funds held by the
+contract. `authorize_and_pay(recipient, amount, work_hash)` requires agent
+auth, checks per-tx cap, recipient allowlist and cumulative UTC-day cap,
+transfers native XLM via the SAC, and emits a `Spend` event carrying the
+work hash. Owner-only `set_caps` / `add_recipient`.
+
+Deployed on testnet:
+[`CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R`](https://stellar.expert/explorer/testnet/contract/CALX23H7PYBVEAQR5BYMAQTQWYSDVWQFRJ4IFVSPF3L45IU4PQSS375R)
+(max 1.5 XLM/tx, 5 XLM/day). Agent payment of 1.5 XLM:
+[`612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07`](https://stellar.expert/explorer/testnet/tx/612797044335b20a0c5980ffc45dbac04a17f9ec43bbfac8590c8da5a2be2d07)
+— recipient balance +1.5 XLM, `spent_today` 1.5 / `remaining_today` 3.5 XLM
+afterwards. A 10 XLM attempt was rejected at simulation with
+`Error(Contract, #5)` (`ExceedsPerTxCap`); no tokens moved. Full deployment
+proof and redeploy steps: [`contract/README.md`](contract/README.md).
+
 ## Testnet proof (real transactions)
 
 - Hardened demo payment, 8/8 checks verified against Horizon:
@@ -153,12 +176,12 @@ database — receipts and policy are JSON files.
 
 ## Limitations (honest)
 
-- **Cap enforcement is client-side + verifier-side, not yet on-chain.** The
-  signed policy means caps can't be forged and violations are detectable by
-  any verifier, but nothing on-chain stops a payer who bypasses this code
-  entirely and pays from their own wallet. A Soroban spending-cap contract
-  (owner/agent/max-per-tx/daily-cap/allowlist, emitting the work hash) is
-  the roadmap item that closes this; see below.
+- **On-chain enforcement covers contract-held funds.** The Soroban contract
+  enforces caps for XLM it holds; a payer paying from their own wallet
+  outside the contract is still only bound by the signed-policy/verifier
+  layer (violations detectable, caps unforgeable). Contract limits: one
+  agent/token/allowlist per instance, caps global not per-task, UTC-day
+  window, no owner withdrawal yet, unaudited — see `contract/README.md`.
 - **Pin the owner key.** Verification checks the policy signature against
   the embedded owner; pass `--owner` (or compare the owner shown in the web
   verifier) so a payer can't swap in their own owner+policy pair.

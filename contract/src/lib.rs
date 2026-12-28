@@ -1,0 +1,288 @@
+//! AgentReceipt spending-cap contract (Stellar / Soroban, testnet).
+//!
+//! The owner funds this contract with the native-asset Stellar Asset
+//! Contract (SAC) token and sets two hard limits for one agent:
+//! a per-transaction cap and a cumulative daily cap (UTC epoch-day
+//! window, `ledger_timestamp / 86_400`). The agent can only pay
+//! allowlisted recipients, and every payment carries the 32-byte
+//! SHA-256 `work_hash` of the prompt+result it pays for, emitted in
+//! the `Spend` event. Unlike the client-side cap in `agent_receipt.py`,
+//! these limits are enforced by the contract itself: an over-cap call
+//! traps and no tokens move.
+//!
+//! Amounts are i128 in the token's smallest unit (stroops for XLM,
+//! 1 XLM = 10_000_000).
+#![no_std]
+
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, Vec,
+};
+
+const DAY_SECONDS: u64 = 86_400;
+// Keep instance storage alive for roughly 30 days of ledgers at a time.
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 500_000;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyInitialized = 1,
+    NotInitialized = 2,
+    InvalidAmount = 3,
+    InvalidCap = 4,
+    ExceedsPerTxCap = 5,
+    ExceedsDailyCap = 6,
+    RecipientNotAllowed = 7,
+    EmptyAllowlist = 8,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub owner: Address,
+    pub agent: Address,
+    pub token: Address,
+    pub max_per_tx: i128,
+    pub daily_cap: i128,
+    pub allowed_recipients: Vec<Address>,
+    pub spent_today: i128,
+    pub day: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum DataKey {
+    Config,
+}
+
+/// Emitted on every successful capped payment. `work_hash` is the
+/// SHA-256 of the work being paid for, so the payment, the budget
+/// check, and the proof of work are bound in one transaction.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Spend {
+    #[topic]
+    pub recipient: Address,
+    #[topic]
+    pub work_hash: BytesN<32>,
+    pub amount: i128,
+    pub spent_today: i128,
+    pub day: u64,
+}
+
+#[contract]
+pub struct SpendingCap;
+
+#[contractimpl]
+impl SpendingCap {
+    /// One-time setup. `token` is the SAC address (native XLM on
+    /// testnet: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC).
+    /// Fund the contract afterwards by transferring that token to the
+    /// contract address; the agent can never move more than the caps,
+    /// no matter how much the contract holds.
+    pub fn init(
+        env: Env,
+        owner: Address,
+        agent: Address,
+        token: Address,
+        max_per_tx: i128,
+        daily_cap: i128,
+        allowed_recipients: Vec<Address>,
+    ) -> Result<(), Error> {
+        if env.storage().instance().has(&DataKey::Config) {
+            return Err(Error::AlreadyInitialized);
+        }
+        if max_per_tx <= 0 || daily_cap <= 0 {
+            return Err(Error::InvalidCap);
+        }
+        if allowed_recipients.is_empty() {
+            return Err(Error::EmptyAllowlist);
+        }
+        let config = Config {
+            owner,
+            agent,
+            token,
+            max_per_tx,
+            daily_cap,
+            allowed_recipients,
+            spent_today: 0,
+            day: Self::current_day(&env),
+        };
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    /// Pay `recipient` `amount` from the contract balance, if and only
+    /// if the agent authorized this call, the amount is within the
+    /// per-transaction cap, the recipient is allowlisted, and the
+    /// cumulative spend for the current UTC day stays within the
+    /// daily cap. Returns the new cumulative spend for today.
+    pub fn authorize_and_pay(
+        env: Env,
+        recipient: Address,
+        amount: i128,
+        work_hash: BytesN<32>,
+    ) -> Result<i128, Error> {
+        let mut config = Self::load(&env)?;
+        config.agent.require_auth();
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if amount > config.max_per_tx {
+            return Err(Error::ExceedsPerTxCap);
+        }
+        if !config.allowed_recipients.contains(&recipient) {
+            return Err(Error::RecipientNotAllowed);
+        }
+
+        let today = Self::current_day(&env);
+        if today != config.day {
+            config.day = today;
+            config.spent_today = 0;
+        }
+        let new_spent = config
+            .spent_today
+            .checked_add(amount)
+            .ok_or(Error::ExceedsDailyCap)?;
+        if new_spent > config.daily_cap {
+            return Err(Error::ExceedsDailyCap);
+        }
+        config.spent_today = new_spent;
+
+        // Record the spend before the transfer; if the transfer traps
+        // (e.g. contract underfunded) the whole transaction rolls back,
+        // so a failed payment never consumes budget.
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        token::Client::new(&env, &config.token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &amount,
+        );
+
+        Spend {
+            recipient,
+            work_hash,
+            amount,
+            spent_today: new_spent,
+            day: today,
+        }
+        .publish(&env);
+
+        Ok(new_spent)
+    }
+
+    /// Owner-only: adjust the caps (e.g. tighten after a bad day).
+    pub fn set_caps(env: Env, max_per_tx: i128, daily_cap: i128) -> Result<(), Error> {
+        let mut config = Self::load(&env)?;
+        config.owner.require_auth();
+        if max_per_tx <= 0 || daily_cap <= 0 {
+            return Err(Error::InvalidCap);
+        }
+        config.max_per_tx = max_per_tx;
+        config.daily_cap = daily_cap;
+        env.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
+    }
+
+    /// Owner-only: allow one more recipient.
+    pub fn add_recipient(env: Env, recipient: Address) -> Result<(), Error> {
+        let mut config = Self::load(&env)?;
+        config.owner.require_auth();
+        if !config.allowed_recipients.contains(&recipient) {
+            config.allowed_recipients.push_back(recipient);
+            env.storage().instance().set(&DataKey::Config, &config);
+        }
+        Ok(())
+    }
+
+    pub fn config(env: Env) -> Result<Config, Error> {
+        Self::load(&env)
+    }
+
+    /// Cumulative spend in the current UTC day (0 after rollover).
+    pub fn spent_today(env: Env) -> Result<i128, Error> {
+        let config = Self::load(&env)?;
+        if Self::current_day(&env) != config.day {
+            Ok(0)
+        } else {
+            Ok(config.spent_today)
+        }
+    }
+
+    pub fn remaining_today(env: Env) -> Result<i128, Error> {
+        let config = Self::load(&env)?;
+        let spent = if Self::current_day(&env) != config.day {
+            0
+        } else {
+            config.spent_today
+        };
+        Ok(config.daily_cap - spent)
+    }
+
+    /// Token balance currently held by the contract.
+    pub fn balance(env: Env) -> Result<i128, Error> {
+        let config = Self::load(&env)?;
+        Ok(token::Client::new(&env, &config.token).balance(&env.current_contract_address()))
+    }
+
+    fn load(env: &Env) -> Result<Config, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config)
+            .ok_or(Error::NotInitialized)
+    }
+
+    fn current_day(env: &Env) -> u64 {
+        env.ledger().timestamp() / DAY_SECONDS
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::vec;
+
+    #[test]
+    fn over_cap_and_unlisted_recipient_are_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let token = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let id = env.register(SpendingCap, ());
+        let client = SpendingCapClient::new(&env, &id);
+        client.init(
+            &owner,
+            &agent,
+            &token,
+            &15_000_000, // 1.5 XLM per tx
+            &50_000_000, // 5 XLM per day
+            &vec![&env, recipient.clone()],
+        );
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        // 10 XLM > 1.5 XLM per-tx cap: rejected before any transfer.
+        assert_eq!(
+            client.try_authorize_and_pay(&recipient, &100_000_000, &hash),
+            Err(Ok(Error::ExceedsPerTxCap))
+        );
+        // Within cap but not allowlisted: rejected.
+        assert_eq!(
+            client.try_authorize_and_pay(&stranger, &10_000_000, &hash),
+            Err(Ok(Error::RecipientNotAllowed))
+        );
+        assert_eq!(client.spent_today(), 0);
+    }
+}
