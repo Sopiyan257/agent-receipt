@@ -306,6 +306,7 @@ def test_horizon_requires_successful_native_payment(tmp_path, monkeypatch):
             class T:
                 def transaction(self, h):
                     return FakeCall({"successful": outer.successful,
+                                     "source_account": r.payer,
                                      "memo_type": "hash", "memo": memo})
             return T()
         def operations(self):
@@ -325,3 +326,115 @@ def test_horizon_requires_successful_native_payment(tmp_path, monkeypatch):
                            receipts_dir=tmp_path, check_chain=True)
         assert v.ok is ok, (successful, asset, v.detail)
         assert v.checks["tx_successful"] is successful
+
+
+# ------------------------------------------------- audit hardening (29 Dec)
+def test_receipt_save_rejects_path_traversal(tmp_path):
+    policy = make_policy()
+    r = make_receipt(policy, tmp_path)
+    for bad in ["../evil", "a/b", "..", "", "t1.json", "t 1"]:
+        evil = Receipt(**{**asdict(r), "task_id": bad})
+        with pytest.raises(ValueError, match="task_id"):
+            evil.save(tmp_path)
+    assert not (tmp_path.parent / "evil.json").exists()
+
+
+def test_empty_allowlist_is_fail_closed(tmp_path):
+    policy = Policy(owner=OWNER.public_key, agents={
+        "research-agent": AgentPolicy(max_per_tx_xlm="5.0",
+                                      daily_cap_xlm="12.0",
+                                      allowed_recipients=[])
+    }).sign(OWNER.secret)
+    with pytest.raises(ValueError, match="allowlist"):
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="1",
+                       receipts_dir=tmp_path)
+    r = make_receipt(policy, tmp_path)
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["recipient_allowlisted"]
+
+
+def test_policy_rejects_bad_caps():
+    for bad in ["0", "-1", "NaN", "Infinity", "-Infinity", "1.00000001"]:
+        with pytest.raises(ValueError):
+            AgentPolicy(max_per_tx_xlm=bad, daily_cap_xlm="12.0",
+                        allowed_recipients=[AGENT_WALLET])
+        with pytest.raises(ValueError):
+            AgentPolicy(max_per_tx_xlm="5.0", daily_cap_xlm="12.0",
+                        allowed_recipients=[AGENT_WALLET],
+                        task_caps={"t": bad})
+    with pytest.raises(ValueError):
+        normalize_amount("0.00000001")  # beyond Stellar 7dp
+    assert normalize_amount("0.0000001") == "0.0000001"
+
+
+def test_verify_warns_when_owner_not_pinned(tmp_path):
+    r = make_receipt(make_policy(), tmp_path)
+    v = verify_receipt(r, receipts_dir=tmp_path, check_chain=False)
+    assert v.checks["owner_pinned"] is False
+    assert "NOT pinned" in v.detail
+    v2 = verify_receipt(r, expected_owner=OWNER.public_key,
+                        receipts_dir=tmp_path, check_chain=False)
+    assert v2.checks["owner_pinned"] is True and v2.ok
+
+
+def test_verify_skips_history_checks_without_receipts_dir(tmp_path):
+    r = make_receipt(make_policy(), tmp_path)
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=None, check_chain=False)
+    assert v.checks["task_id_unique"] is None
+    assert v.checks["within_daily_cap"] is None
+    assert "NOT checked" in v.detail
+
+
+def test_verify_rejects_wrong_versions(tmp_path):
+    r = make_receipt(make_policy(), tmp_path)
+    bad_receipt = Receipt(**{**asdict(r), "version": 99})
+    v = verify_receipt(bad_receipt, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["receipt_version_supported"]
+    bad_policy = copy.deepcopy(r.policy); bad_policy["version"] = 99
+    v = verify_receipt(Receipt(**{**asdict(r), "policy": bad_policy}),
+                       expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert not v.ok and not v.checks["policy_version_supported"]
+
+
+def test_horizon_rejects_extra_payment_and_wrong_source(tmp_path, monkeypatch):
+    import agent_receipt
+    import base64 as b64
+    r = make_receipt(make_policy(), tmp_path)
+    memo = b64.b64encode(bytes.fromhex(r.work_hash)).decode()
+    good_op = {"type": "payment", "from": r.payer, "to": r.recipient,
+               "amount": "1.5000000", "asset_type": "native"}
+
+    class FakeCall:
+        def __init__(self, value): self.value = value
+        def call(self): return self.value
+    class FakeServer:
+        def __init__(self, source, ops): self.source, self.ops = source, ops
+        def transactions(self):
+            outer = self
+            class T:
+                def transaction(self, h):
+                    return FakeCall({"successful": True,
+                                     "source_account": outer.source,
+                                     "memo_type": "hash", "memo": memo})
+            return T()
+        def operations(self):
+            outer = self
+            class O:
+                def for_transaction(self, h):
+                    return FakeCall({"_embedded": {"records": outer.ops}})
+            return O()
+    cases = [(r.payer, [good_op], True),
+             (r.payer, [good_op, dict(good_op, amount="9")], False),
+             (ROGUE_WALLET, [good_op], False)]
+    for source, ops, ok in cases:
+        monkeypatch.setattr(agent_receipt, "_server",
+                            lambda url, s=source, o=ops: FakeServer(s, o))
+        v = verify_receipt(r, expected_owner=OWNER.public_key,
+                           receipts_dir=tmp_path, check_chain=True)
+        assert v.ok is ok, (source, ops, v.detail)
+        assert v.checks["payment_matches"] is ok

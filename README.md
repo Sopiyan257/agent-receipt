@@ -97,7 +97,7 @@ flowchart LR
 
 Creates a venv, installs `stellar-sdk`, runs the full demo: fresh testnet
 accounts funded via Friendbot, owner-signed policy, 1.5 XLM capped payment
-bound to the hashed result, 10/10 verification checks PASS against Horizon,
+bound to the hashed result, 13/13 verification checks PASS against Horizon,
 then tamper / forged-cap / replay / rogue-recipient / over-budget attacks —
 all rejected or blocked before signing. Requires Python 3.10+ and network
 access to Stellar testnet.
@@ -163,7 +163,7 @@ leaving contract balance 0. Full deployment proof and redeploy steps:
 
 ## Testnet proof (real transactions)
 
-- Hardened demo payment, 10/10 checks verified against Horizon:
+- Hardened demo payment, 13/13 checks verified against Horizon:
   [`f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0`](https://stellar.expert/explorer/testnet/tx/f8731274733696d50614c600571a7695e21b42a32e0a9c5d60103dc97d87fee0)
   — 1.5 XLM, memo-hash = SHA-256 of the canonical payload
   (`eb8173d3995f17008accb18f45016fa69f505c4046b4c7b8a321a70131e8c6c0`).
@@ -175,16 +175,20 @@ leaving contract balance 0. Full deployment proof and redeploy steps:
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q                          # 19 unit tests
-AGENT_RECEIPT_LIVE=1 .venv/bin/python -m pytest -q     # + live testnet pay/verify/attacks (20)
+.venv/bin/python -m pytest -q                          # 26 unit tests
+AGENT_RECEIPT_LIVE=1 .venv/bin/python -m pytest -q     # + live testnet pay/verify/attacks (27)
 ```
 
 Unit tests cover: hash binds every field, delimiter collision, Unicode
 hash parity with the JS verifier, amount normalization (`1.50` = `1.5`),
 policy signature + forged cap, expired policy, swapped owner (pinned),
 replay duplicate task_id, cumulative daily cap, recipient allowlist,
-tamper rejection, and Horizon checks (failed tx / non-native asset
-rejected). Contract tests (`cd contract && cargo test`, 2 tests) cover
+tamper rejection, Horizon checks (failed tx / non-native asset / extra
+payment op / wrong tx source rejected, operations paginated), receipt
+path-traversal rejection, empty-allowlist fail-closed, bad-cap rejection
+(zero/negative/NaN/Infinity/>7dp), unpinned-owner warning, SKIP (not
+false PASS) history checks without a receipts directory, and version
+checks. Contract tests (`cd contract && cargo test`, 3 tests) cover
 over-cap + unlisted recipient, on-chain replay rejection, and owner
 withdrawal with real SAC transfers.
 
@@ -232,5 +236,31 @@ database — receipts and policy are JSON files.
 - **Prompt/result live in the receipt file**, not on-chain (only their hash
   is). Lose the bundle and you can still see the payment and hash, but not
   reconstruct the work.
+- **Deployed contract predates the latest source hardening.** The testnet
+  contract above was deployed before `init()` gained `owner.require_auth()`
+  (front-running guard), `remaining_today()` became saturating, and admin
+  calls (`withdraw`/`set_caps`/`add_recipient`) started extending instance
+  TTL. Those fixes are in `contract/src/lib.rs` with tests, but the deployed
+  v2 bytecode does not contain them — redeploy is required before any
+  production use. (Deploy+init back-to-back by the owner mitigated the
+  init window for this deployment.)
+- **Used-work-hash TTL.** On-chain replay entries are persistent storage
+  extended to ~500k ledgers (~30 days) on write; an entry untouched past
+  its TTL can be archived, and the same work hash could then be replayed
+  unless the entry is restored/extended. Production should extend TTL on
+  read paths or use a longer-lived replay registry.
+- **No `remove_recipient` / `rotate_agent` / `pause`.** If the agent key
+  leaks, the owner's only lever is `withdraw` of all unspent funds (caps
+  still bound the leak until then). Likewise `max_per_tx <= daily_cap` is
+  not enforced as an invariant (daily cap still binds, so it cannot be
+  exploited, only misconfigured).
+- **Local clock for Layer-1 day bucketing.** `created_at` is the payer's
+  local unix time, not Horizon's ledger `closed_at`; a skewed payer clock
+  shifts which UTC day a payment counts against in the local receipts
+  accounting. The Soroban layer uses ledger timestamp and is unaffected.
+- **Payment retry loop.** Submission retries the same signed envelope up
+  to 4 times (safe: same sequence number, cannot double-apply), including
+  after deterministic failures such as insufficient balance, so a doomed
+  payment takes ~9 s extra to surface its error.
 - Testnet only as shipped; mainnet would need the network passphrase and
   Horizon URL switched and real key management.

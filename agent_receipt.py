@@ -25,6 +25,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -50,20 +51,31 @@ def canonical_json(obj) -> bytes:
                       ensure_ascii=False).encode("utf-8")
 
 
+def _parse_amount(value: str) -> Decimal:
+    """Parse a Stellar amount: finite, at most 7 decimal places (stroops)."""
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, TypeError):
+        raise ValueError(f"invalid amount: {value!r}")
+    if not amount.is_finite():
+        raise ValueError(f"amount must be finite: {value!r}")
+    if amount.normalize().as_tuple().exponent < -7:
+        raise ValueError(f"amount has more than 7 decimal places: {value!r}")
+    return amount
+
+
 def normalize_amount(value: str) -> str:
     """Canonical amount string: "1.50" -> "1.5", "5.0" -> "5".
 
     Used everywhere an amount/cap enters a hash or signed policy, so the
     same numeric value always produces the same bytes in Python and JS.
+    Rejects NaN/Infinity and precision beyond Stellar's 7 decimal places.
     """
-    return format(Decimal(value).normalize(), "f")
+    return format(_parse_amount(value).normalize(), "f")
 
 
 def _amount(value: str) -> Decimal:
-    try:
-        amount = Decimal(value)
-    except (InvalidOperation, TypeError):
-        raise ValueError(f"invalid amount: {value!r}")
+    amount = _parse_amount(value)
     if amount <= 0:
         raise ValueError("amount must be positive")
     return amount
@@ -78,9 +90,12 @@ class AgentPolicy:
     task_caps: dict[str, str] = field(default_factory=dict)  # task_id -> cap
 
     def __post_init__(self):
-        self.max_per_tx_xlm = normalize_amount(self.max_per_tx_xlm)
-        self.daily_cap_xlm = normalize_amount(self.daily_cap_xlm)
-        self.task_caps = {k: normalize_amount(v) for k, v in self.task_caps.items()}
+        # _amount (not just normalize) so zero/negative/NaN/Infinity caps
+        # and >7-decimal precision are rejected when a policy is loaded.
+        self.max_per_tx_xlm = normalize_amount(str(_amount(self.max_per_tx_xlm)))
+        self.daily_cap_xlm = normalize_amount(str(_amount(self.daily_cap_xlm)))
+        self.task_caps = {k: normalize_amount(str(_amount(v)))
+                          for k, v in self.task_caps.items()}
 
     def cap_for(self, task_id: str) -> str:
         return self.task_caps.get(task_id, self.max_per_tx_xlm)
@@ -200,8 +215,16 @@ class Receipt:
         return hashlib.sha256(canonical_json(self.payload())).hexdigest()
 
     def save(self, directory: Path = RECEIPTS_DIR) -> Path:
+        # task_id becomes a filename: reject path separators/traversal so a
+        # crafted task_id ("../x") can never write outside receipts/.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.task_id or ""):
+            raise ValueError(f"invalid task_id {self.task_id!r}: "
+                             "only [A-Za-z0-9_-] allowed")
+        directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{self.task_id}.json"
+        path = (directory / f"{self.task_id}.json").resolve()
+        if path.parent != directory.resolve():
+            raise ValueError(f"task_id {self.task_id!r} escapes receipts directory")
         path.write_text(json.dumps(asdict(self), indent=2) + "\n")
         return path
 
@@ -251,7 +274,9 @@ def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
                          f"{policy.valid_until} (valid_until); owner must re-sign")
     ap = policy.agent_policy(agent)
     amount = _amount(amount_xlm)
-    if ap.allowed_recipients and recipient not in ap.allowed_recipients:
+    # Fail-closed: an empty allowlist allows nobody (matches the Soroban
+    # contract's EmptyAllowlist), it does not mean "anyone".
+    if recipient not in ap.allowed_recipients:
         raise ValueError(f"recipient {recipient} not in allowlist for agent={agent!r}")
     cap = ap.cap_for(task_id)
     if amount > Decimal(cap):
@@ -350,8 +375,31 @@ def pay_for_work(
 @dataclass
 class Verification:
     ok: bool
-    checks: dict[str, bool]
+    # True = PASS, False = FAIL, None = SKIP (not checked, e.g. no receipt
+    # history supplied). "owner_pinned" False is a warning, not a failure:
+    # verification still ran, but against the embedded owner only.
+    checks: dict[str, bool | None]
     detail: str = ""
+
+
+def _all_operations(server, tx_hash: str) -> list[dict]:
+    """Every operation of a tx, following Horizon pagination (the default
+    page is only 10 records)."""
+    builder = server.operations().for_transaction(tx_hash)
+    if hasattr(builder, "limit"):
+        builder = builder.limit(200)
+    page = builder.call()
+    records = list(page.get("_embedded", {}).get("records", []))
+    for _ in range(10):  # hard cap: a payment tx never needs more pages
+        if not page.get("_links", {}).get("next", {}).get("href") \
+                or not hasattr(builder, "next"):
+            break
+        page = builder.next()
+        batch = page.get("_embedded", {}).get("records", [])
+        if not batch:
+            break
+        records.extend(batch)
+    return records
 
 
 def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
@@ -363,7 +411,16 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
     Pin `expected_owner` out-of-band: the embedded policy is checked against
     that key, so a payer cannot swap in their own owner+policy pair.
     """
-    checks: dict[str, bool] = {}
+    checks: dict[str, bool | None] = {}
+    warnings: list[str] = []
+    # 0. Format versions must be ones this verifier understands.
+    checks["receipt_version_supported"] = receipt.version == VERSION
+    # Pinning is what stops an attacker swapping in their own owner+policy
+    # pair; without it, say so loudly instead of silently passing.
+    checks["owner_pinned"] = expected_owner is not None
+    if expected_owner is None:
+        warnings.append("owner NOT pinned (pass expected_owner/--owner): "
+                        "policy checked against embedded owner only")
     # 1. Work payload still hashes to the claimed digest (tamper detection).
     checks["hash_matches_work"] = receipt.recomputed_hash() == receipt.work_hash
     # 2. Embedded policy carries a valid owner signature, owner matches the
@@ -373,6 +430,7 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
         ap = policy.agents.get(receipt.agent)
     except Exception:
         policy, ap = None, None
+    checks["policy_version_supported"] = bool(policy and policy.version == VERSION)
     checks["policy_signature_valid"] = bool(
         policy and policy.verify_signature() and policy.owner == receipt.owner
         and (expected_owner is None or policy.owner == expected_owner))
@@ -383,27 +441,35 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
     checks["within_signed_cap"] = bool(
         ap and Decimal(receipt.cap_xlm) == Decimal(ap.cap_for(receipt.task_id))
         and Decimal(receipt.amount_xlm) <= Decimal(receipt.cap_xlm))
-    # 4. Recipient is on the signed allowlist.
+    # 4. Recipient is on the signed allowlist (empty = nobody, fail-closed,
+    #    matching the Soroban contract's EmptyAllowlist).
     checks["recipient_allowlisted"] = bool(
-        ap and (not ap.allowed_recipients
-                or receipt.recipient in ap.allowed_recipients))
+        ap and receipt.recipient in ap.allowed_recipients)
     # 5. Replay + cumulative: no other receipt reuses this task_id, and the
     #    agent's total that UTC day stays within the signed daily cap.
-    others = [r for r in _scan_receipts(receipts_dir)
-              if r.tx_hash != receipt.tx_hash] if receipts_dir else []
-    checks["task_id_unique"] = not any(r.task_id == receipt.task_id for r in others)
-    if ap:
-        total = spent_on_day(others, receipt.agent, _utc_day(receipt.created_at)) \
-            + Decimal(receipt.amount_xlm)
-        checks["within_daily_cap"] = total <= Decimal(ap.daily_cap_xlm)
+    #    Without a receipts directory there is no history to check against:
+    #    report SKIP, never a false PASS.
+    if receipts_dir is None:
+        checks["task_id_unique"] = None
+        checks["within_daily_cap"] = None
+        warnings.append("receipt history not supplied (receipts_dir=None): "
+                        "task_id uniqueness and daily cap NOT checked")
     else:
-        checks["within_daily_cap"] = False
+        others = [r for r in _scan_receipts(receipts_dir)
+                  if r.tx_hash != receipt.tx_hash]
+        checks["task_id_unique"] = not any(r.task_id == receipt.task_id for r in others)
+        if ap:
+            total = spent_on_day(others, receipt.agent, _utc_day(receipt.created_at)) \
+                + Decimal(receipt.amount_xlm)
+            checks["within_daily_cap"] = total <= Decimal(ap.daily_cap_xlm)
+        else:
+            checks["within_daily_cap"] = False
     if check_chain:
         # 6. On-chain tx carries the hash as memo-hash and pays as claimed.
         server = _server(horizon_url)
         try:
             tx = server.transactions().transaction(receipt.tx_hash).call()
-            ops = server.operations().for_transaction(receipt.tx_hash).call()["_embedded"]["records"]
+            ops = _all_operations(server, receipt.tx_hash)
         except Exception as exc:
             return Verification(False, checks, f"horizon lookup failed: {exc}")
         memo_hex = ""
@@ -415,15 +481,24 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
         checks["tx_successful"] = tx.get("successful") is True
         checks["memo_hash_matches"] = memo_hex == receipt.work_hash
         payments = [op for op in ops if op.get("type") == "payment"]
-        checks["payment_matches"] = checks["tx_successful"] and any(
-            op.get("from") == receipt.payer
-            and op.get("to") == receipt.recipient
-            and Decimal(op.get("amount", "0")) == Decimal(receipt.amount_xlm)
-            and op.get("asset_type") == "native"
-            for op in payments)
-    ok = all(checks.values())
-    failed = [name for name, passed in checks.items() if not passed]
-    return Verification(ok, checks, "" if ok else f"failed: {', '.join(failed)}")
+        # Exactly one payment op, from the claimed payer (tx source must
+        # also be the payer): an extra smuggled payment fails verification.
+        checks["payment_matches"] = bool(
+            checks["tx_successful"]
+            and tx.get("source_account") == receipt.payer
+            and len(payments) == 1
+            and payments[0].get("from") == receipt.payer
+            and payments[0].get("to") == receipt.recipient
+            and Decimal(payments[0].get("amount", "0")) == Decimal(receipt.amount_xlm)
+            and payments[0].get("asset_type") == "native")
+    failed = [name for name, passed in checks.items()
+              if passed is False and name != "owner_pinned"]
+    ok = not failed
+    detail_parts = []
+    if failed:
+        detail_parts.append(f"failed: {', '.join(failed)}")
+    detail_parts.extend(f"warning: {w}" for w in warnings)
+    return Verification(ok, checks, "; ".join(detail_parts))
 
 
 # ----------------------------------------------------------- agent wrapper
@@ -452,6 +527,14 @@ def receipted_task(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
             return result, receipt
         return wrapper
     return decorator
+
+
+def _check_label(name: str, passed: bool | None) -> str:
+    if passed is None:
+        return "SKIP"
+    if name == "owner_pinned" and not passed:
+        return "WARN"
+    return "PASS" if passed else "FAIL"
 
 
 # -------------------------------------------------------------------- CLI
@@ -493,7 +576,7 @@ def cmd_demo(_args: argparse.Namespace) -> int:
     print("\nverifying against Horizon (owner pinned)...")
     verdict = verify_receipt(receipt, expected_owner=owner.public_key)
     for name, passed in verdict.checks.items():
-        print(f"  {'PASS' if passed else 'FAIL'}  {name}")
+        print(f"  {_check_label(name, passed)}  {name}")
     print(f"  => {'VERIFIED' if verdict.ok else 'REJECTED: ' + verdict.detail}")
 
     attacks = []
@@ -582,8 +665,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     receipt = Receipt.load(args.receipt)
     verdict = verify_receipt(receipt, expected_owner=args.owner)
     for name, passed in verdict.checks.items():
-        print(f"{'PASS' if passed else 'FAIL'}  {name}")
-    print("VERIFIED" if verdict.ok else f"REJECTED: {verdict.detail}")
+        print(f"{_check_label(name, passed)}  {name}")
+    if verdict.ok and verdict.detail:
+        print(f"VERIFIED ({verdict.detail})")
+    else:
+        print("VERIFIED" if verdict.ok else f"REJECTED: {verdict.detail}")
     return 0 if verdict.ok else 1
 
 

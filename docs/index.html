@@ -5,25 +5,39 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AgentReceipt — Live Web Verifier (Stellar testnet)</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
-         padding: 0 1rem; line-height: 1.5; color: #111; }
-  h1 { margin-bottom: .2rem; } .sub { color: #555; margin-top: 0; }
-  #status { font-size: 1.6rem; font-weight: 700; padding: .6rem 1rem;
-            border-radius: .5rem; margin: 1rem 0; background: #eee; }
-  #status.ok { background: #d9f2e2; color: #0a5c2e; }
-  #status.bad { background: #fbe0e0; color: #8c1d1d; }
-  textarea { width: 100%; min-height: 4.5rem; font: inherit; padding: .5rem;
-             box-sizing: border-box; }
+  :root { color-scheme: light; }
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px;
+         margin: 2rem auto; padding: 0 1rem; line-height: 1.55; color: #17202a;
+         background: #f6f7f9; }
+  .card { background: #fff; border: 1px solid #e2e6ea; border-radius: 14px;
+          padding: 1.4rem 1.5rem; box-shadow: 0 2px 14px rgba(20,30,45,.07); }
+  h1 { margin: 0 0 .2rem; letter-spacing: -.02em; }
+  .sub { color: #5b6672; margin-top: 0; }
+  #status { display: inline-block; font-size: 1.25rem; font-weight: 800;
+            letter-spacing: .02em; padding: .45rem 1.1rem; border-radius: 999px;
+            margin: 1rem 0; background: #eceff2; color: #5b6672; }
+  #status.ok { background: #0a7a3d; color: #fff; }
+  #status.bad { background: #b3261e; color: #fff; }
+  textarea, input[type=text] { width: 100%; font: inherit; padding: .55rem .7rem;
+             box-sizing: border-box; border: 1px solid #c9d1d9;
+             border-radius: 8px; background: #fbfcfd; }
+  textarea { min-height: 4.5rem; }
+  label { display: block; margin-top: 1rem; }
   table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
-  td { border-top: 1px solid #ddd; padding: .35rem .5rem; vertical-align: top;
+  td { border-top: 1px solid #e8ecef; padding: .4rem .5rem; vertical-align: top;
        word-break: break-all; }
-  td:first-child { width: 11rem; color: #555; }
-  .pass { color: #0a5c2e; font-weight: 600; } .fail { color: #8c1d1d; font-weight: 600; }
-  button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
-  code { font-size: .85em; }
+  td:first-child { width: 12rem; color: #5b6672; }
+  .pass { color: #0a7a3d; font-weight: 700; }
+  .fail { color: #b3261e; font-weight: 700; }
+  button { font: inherit; font-weight: 600; padding: .55rem 1.1rem; cursor: pointer;
+           border: 0; border-radius: 999px; background: #17202a; color: #fff; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: .82em; word-break: break-all; }
+  a { color: #0b5cad; }
 </style>
 </head>
 <body>
+<div class="card">
 <h1>AgentReceipt</h1>
 <p class="sub">Budget-capped agent payments on Stellar, cryptographically bound
 to the work they pay for. This page verifies a real testnet receipt live
@@ -32,6 +46,8 @@ against Horizon — no install, no trust in the payer.</p>
 <button id="load">Load demo receipt</button>
 <div id="status">Not loaded yet</div>
 
+<label for="pinned"><strong>Pinned owner key (paste the owner G… key you trust):</strong></label>
+<input type="text" id="pinned" class="mono" placeholder="G… (leave empty = owner not pinned, weaker)">
 <label for="result"><strong>Result (edit one character and watch it break):</strong></label>
 <textarea id="result"></textarea>
 
@@ -44,7 +60,12 @@ timestamp, prompt, result — is canonical-JSON SHA-256 hashed and sent as the
 Stellar transaction's memo-hash (exactly 32 bytes). Verification recomputes
 the hash, checks the owner's Ed25519 signature on the policy, and pulls the
 transaction from Horizon to confirm memo-hash, payer, recipient and amount.</p>
+<p>On-chain enforcement (Layer 2): Soroban spending-cap contract
+<a class="mono" href="https://stellar.expert/explorer/testnet/contract/CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM">CBBG6UCQ…GVSM</a>
+on Stellar Expert — caps, allowlist and work-hash replay enforced by the
+contract itself for funds it holds.</p>
 <p><a href="https://github.com/">Source repo</a> · Stellar testnet only, no real funds.</p>
+</div>
 
 <script>
 // Real demo receipt from `./run.sh` (Stellar testnet). Regenerate by running
@@ -141,7 +162,11 @@ async function render() {
   const ap = receipt.policy.agents[receipt.agent] || {};
   const cap = (ap.task_caps && ap.task_caps[receipt.task_id]) || ap.max_per_tx_xlm;
   const sig = await verifyPolicySignature(receipt.policy);
+  const pinned = document.getElementById("pinned").value.trim();
   const checks = [
+    ["Owner pinned (matches key you pasted)",
+      pinned ? pinned === receipt.owner
+             : "not pinned — paste the trusted owner key above"],
     ["Hash matches work (tamper detection)", digest === receipt.work_hash],
     ["Owner signature on policy valid",
       sig === null ? "unsupported in this browser (Python verifier checks it)" : sig],
@@ -151,7 +176,7 @@ async function render() {
       normalizeAmount(receipt.cap_xlm) === normalizeAmount(cap) &&
       parseFloat(receipt.amount_xlm) <= parseFloat(cap)],
     ["Recipient on signed allowlist",
-      !ap.allowed_recipients || ap.allowed_recipients.includes(receipt.recipient)],
+      !!ap.allowed_recipients && ap.allowed_recipients.includes(receipt.recipient)],
     ["On-chain tx successful", chain ? chain.successful : "loading…"],
     ["On-chain memo-hash matches", chain ? chain.memoHex === receipt.work_hash : "loading…"],
     ["On-chain payment matches", chain ? chain.paymentOk : "loading…"]
@@ -159,7 +184,8 @@ async function render() {
   document.getElementById("checks").innerHTML = checks.map(([name, ok]) =>
     `<tr><td>${name}</td><td class="${ok === true ? "pass" : ok === false ? "fail" : ""}">` +
     `${ok === true ? "✅ PASS" : ok === false ? "❌ FAIL" : ok}</td></tr>`).join("");
-  const allOk = checks.every(([, ok]) => ok === true || typeof ok === "string" && ok.startsWith("unsupported"));
+  const allOk = checks.every(([, ok]) => ok === true ||
+    typeof ok === "string" && (ok.startsWith("unsupported") || ok.startsWith("not pinned")));
   const anyFail = checks.some(([, ok]) => ok === false);
   const status = document.getElementById("status");
   status.textContent = anyFail ? "❌ TAMPERED / REJECTED"
@@ -171,21 +197,31 @@ async function render() {
     ["Work hash", `<code>${receipt.work_hash}</code>`],
     ["Recomputed hash", `<code>${digest}</code>`],
     ["Tx", `<a href="https://stellar.expert/explorer/testnet/tx/${receipt.tx_hash}"><code>${receipt.tx_hash}</code></a>`],
-    ["Owner (pin this key)", `<code>${receipt.owner}</code>`]
+    ["Owner (pin this key)", `<code>${receipt.owner}</code>`],
+    ["Pinned owner", pinned ? `<code>${pinned}</code>` : "— not pinned —"],
+    ["Policy ID", receipt.policy.policy_id || "—"],
+    ["Policy valid until", receipt.policy.valid_until
+      ? new Date(receipt.policy.valid_until * 1000).toISOString() +
+        ` (unix ${receipt.policy.valid_until})` : "no expiry set"],
+    ["Soroban contract (Layer 2)",
+      `<a href="https://stellar.expert/explorer/testnet/contract/CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM"><code>CBBG6UCQEBL3GLWBRUCFJTCSGT2FCKNGOVMH5J6GIVQROPM5NZP6GVSM</code></a>`]
   ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
 }
 
 async function loadChain() {
   const tx = await (await fetch(`${HORIZON}/transactions/${receipt.tx_hash}`)).json();
-  const ops = await (await fetch(`${HORIZON}/transactions/${receipt.tx_hash}/operations`)).json();
+  const ops = await (await fetch(
+    `${HORIZON}/transactions/${receipt.tx_hash}/operations?limit=200`)).json();
   const memoHex = tx.memo_type === "hash" && tx.memo
     ? [...Uint8Array.from(atob(tx.memo), c => c.charCodeAt(0))]
         .map(b => b.toString(16).padStart(2, "0")).join("") : "";
-  const paymentOk = tx.successful === true && ops._embedded.records.some(op =>
-    op.type === "payment" && op.from === receipt.payer &&
-    op.to === receipt.recipient &&
-    parseFloat(op.amount) === parseFloat(receipt.amount_xlm) &&
-    op.asset_type === "native");
+  const payments = ops._embedded.records.filter(op => op.type === "payment");
+  const paymentOk = tx.successful === true &&
+    tx.source_account === receipt.payer && payments.length === 1 &&
+    payments[0].from === receipt.payer &&
+    payments[0].to === receipt.recipient &&
+    parseFloat(payments[0].amount) === parseFloat(receipt.amount_xlm) &&
+    payments[0].asset_type === "native";
   chain = {memoHex, paymentOk, successful: tx.successful === true};
   render();
 }
@@ -196,6 +232,7 @@ document.getElementById("load").addEventListener("click", () => {
   render(); loadChain();
 });
 document.getElementById("result").addEventListener("input", render);
+document.getElementById("pinned").addEventListener("input", render);
 </script>
 </body>
 </html>

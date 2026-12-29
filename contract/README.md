@@ -79,7 +79,7 @@ Requires Rust (≥1.84, `wasm32v1-none` target) and Stellar CLI 30.x
 ```bash
 rustup target add wasm32v1-none
 stellar contract build          # target/wasm32v1-none/release/spending_cap.wasm
-cargo test                      # 2 unit tests: caps/allowlist, replay + withdraw (real SAC)
+cargo test                      # 3 unit tests: caps/allowlist, replay + withdraw (real SAC), remaining_today saturation
 stellar keys generate owner --network testnet --fund
 stellar contract deploy --wasm target/wasm32v1-none/release/spending_cap.wasm \
   --source-account owner --network testnet
@@ -96,8 +96,18 @@ stellar contract invoke --id <C...> --source-account agent --network testnet -- 
 ## Limitations (honest)
 
 - `init` is a separate call after deploy (not a constructor), so deploy
-  and init should be done back-to-back by the owner; whoever inits
-  first sets the config. A `__constructor` would remove that window.
+  and init should be done back-to-back by the owner. Current source
+  requires `owner.require_auth()` in `init`, so only the named owner can
+  initialize — **but the deployed v2 contract above predates that fix**
+  (and the `remaining_today` saturation + admin `extend_ttl` fixes);
+  redeploy from current source before production use. A `__constructor`
+  would remove the window entirely.
+- No `remove_recipient`, `rotate_agent`, or `pause`: if the agent key
+  leaks, the owner must `withdraw` all unspent funds. `max_per_tx <=
+  daily_cap` is not enforced as an invariant (daily cap still binds).
+- Used-work-hash entries get a one-time TTL extension (~500k ledgers,
+  ~30 days) on write; untouched entries can be archived after that and
+  the hash could be replayed unless restored/extended.
 - One agent, one token, one allowlist per contract instance; caps are
   global, not per-task (the Python client's per-task caps remain the
   finer-grained layer).

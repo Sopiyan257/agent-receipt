@@ -102,6 +102,9 @@ impl SpendingCap {
         daily_cap: i128,
         allowed_recipients: Vec<Address>,
     ) -> Result<(), Error> {
+        // Only the named owner may initialize: without this, anyone could
+        // front-run init after deploy and lock in their own config.
+        owner.require_auth();
         if env.storage().instance().has(&DataKey::Config) {
             return Err(Error::AlreadyInitialized);
         }
@@ -212,6 +215,9 @@ impl SpendingCap {
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         token::Client::new(&env, &config.token).transfer(
             &env.current_contract_address(),
             &config.owner,
@@ -242,6 +248,9 @@ impl SpendingCap {
         config.max_per_tx = max_per_tx;
         config.daily_cap = daily_cap;
         env.storage().instance().set(&DataKey::Config, &config);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Ok(())
     }
 
@@ -253,6 +262,9 @@ impl SpendingCap {
             config.allowed_recipients.push_back(recipient);
             env.storage().instance().set(&DataKey::Config, &config);
         }
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Ok(())
     }
 
@@ -277,7 +289,8 @@ impl SpendingCap {
         } else {
             config.spent_today
         };
-        Ok(config.daily_cap - spent)
+        // saturating: owner may lower daily_cap below spent_today.
+        Ok(config.daily_cap.saturating_sub(spent).max(0))
     }
 
     /// Token balance currently held by the contract.
@@ -375,5 +388,26 @@ mod test {
         assert_eq!(client.balance(), 0);
         // Invalid withdraw amount rejected.
         assert_eq!(client.try_withdraw(&0), Err(Ok(Error::InvalidAmount)));
+    }
+    #[test]
+    fn remaining_today_saturates_when_cap_lowered_below_spent() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(owner.clone());
+        let token = sac.address();
+        let id = env.register(SpendingCap, ());
+        let client = SpendingCapClient::new(&env, &id);
+        client.init(&owner, &agent, &token, &15_000_000, &50_000_000,
+                    &vec![&env, recipient.clone()]);
+        token::StellarAssetClient::new(&env, &token).mint(&id, &100_000_000);
+        let hash = BytesN::from_array(&env, &[3u8; 32]);
+        client.authorize_and_pay(&recipient, &15_000_000, &hash);
+        // Owner tightens daily cap below what was already spent today:
+        // remaining must saturate at 0, not panic/underflow.
+        client.set_caps(&15_000_000, &10_000_000);
+        assert_eq!(client.remaining_today(), 0);
     }
 }
