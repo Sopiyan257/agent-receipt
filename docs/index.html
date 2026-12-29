@@ -7,10 +7,10 @@
 <style>
   :root { color-scheme: light; }
   body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px;
-         margin: 2rem auto; padding: 0 1rem; line-height: 1.55; color: #17202a;
+         margin: 1rem auto; padding: 0 1rem; line-height: 1.55; color: #17202a;
          background: #f6f7f9; }
   .card { background: #fff; border: 1px solid #e2e6ea; border-radius: 14px;
-          padding: 1.4rem 1.5rem; box-shadow: 0 2px 14px rgba(20,30,45,.07); }
+          padding: 1rem 1.25rem; box-shadow: 0 2px 14px rgba(20,30,45,.07); }
   h1 { margin: 0 0 .2rem; letter-spacing: -.02em; }
   .sub { color: #5b6672; margin-top: 0; }
   #status { display: inline-block; font-size: 1.25rem; font-weight: 800;
@@ -55,7 +55,9 @@ against Horizon — no install, no trust in the payer.</p>
 <table id="facts"></table>
 
 <p>How it works: the owner signs a spending policy (per-tx cap, daily cap,
-recipient allowlist). The work payload — agent, task, recipient, amount, cap,
+recipient allowlist, plus a <code>policy_id</code> and <code>valid_until</code>
+expiry inside the signed payload, so expired policies are rejected and
+rotation means issuing a new policy_id). The work payload — agent, task, recipient, amount, cap,
 timestamp, prompt, result — is canonical-JSON SHA-256 hashed and sent as the
 Stellar transaction's memo-hash (exactly 32 bytes). Verification recomputes
 the hash, checks the owner's Ed25519 signature on the policy, and pulls the
@@ -170,8 +172,11 @@ async function render() {
     ["Hash matches work (tamper detection)", digest === receipt.work_hash],
     ["Owner signature on policy valid",
       sig === null ? "unsupported in this browser (Python verifier checks it)" : sig],
-    ["Policy not expired at payment time",
-      !receipt.policy.valid_until || receipt.created_at <= receipt.policy.valid_until],
+    ["Policy not expired at payment time (ledger time)",
+      !receipt.policy.valid_until ||
+      (chain ? chain.ledgerTs : receipt.created_at) <= receipt.policy.valid_until],
+    ["Receipt timestamp matches ledger (±600s, anti-backdating)",
+      chain ? Math.abs(receipt.created_at - chain.ledgerTs) <= 600 : "loading…"],
     ["Amount within signed cap",
       normalizeAmount(receipt.cap_xlm) === normalizeAmount(cap) &&
       parseFloat(receipt.amount_xlm) <= parseFloat(cap)],
@@ -215,14 +220,17 @@ async function loadChain() {
   const memoHex = tx.memo_type === "hash" && tx.memo
     ? [...Uint8Array.from(atob(tx.memo), c => c.charCodeAt(0))]
         .map(b => b.toString(16).padStart(2, "0")).join("") : "";
-  const payments = ops._embedded.records.filter(op => op.type === "payment");
+  const records = ops._embedded.records;
+  const payments = records.filter(op => op.type === "payment");
   const paymentOk = tx.successful === true &&
-    tx.source_account === receipt.payer && payments.length === 1 &&
+    tx.source_account === receipt.payer &&
+    records.length === 1 && payments.length === 1 &&
     payments[0].from === receipt.payer &&
     payments[0].to === receipt.recipient &&
     parseFloat(payments[0].amount) === parseFloat(receipt.amount_xlm) &&
     payments[0].asset_type === "native";
-  chain = {memoHex, paymentOk, successful: tx.successful === true};
+  chain = {memoHex, paymentOk, successful: tx.successful === true,
+           ledgerTs: Math.floor(Date.parse(tx.created_at) / 1000)};
   render();
 }
 

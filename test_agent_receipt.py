@@ -305,8 +305,12 @@ def test_horizon_requires_successful_native_payment(tmp_path, monkeypatch):
             outer = self
             class T:
                 def transaction(self, h):
+                    from datetime import datetime, timezone
                     return FakeCall({"successful": outer.successful,
                                      "source_account": r.payer,
+                                     "created_at": datetime.fromtimestamp(
+                                         r.created_at, timezone.utc).strftime(
+                                         "%Y-%m-%dT%H:%M:%SZ"),
                                      "memo_type": "hash", "memo": memo})
             return T()
         def operations(self):
@@ -418,8 +422,12 @@ def test_horizon_rejects_extra_payment_and_wrong_source(tmp_path, monkeypatch):
             outer = self
             class T:
                 def transaction(self, h):
+                    from datetime import datetime, timezone
                     return FakeCall({"successful": True,
                                      "source_account": outer.source,
+                                     "created_at": datetime.fromtimestamp(
+                                         r.created_at, timezone.utc).strftime(
+                                         "%Y-%m-%dT%H:%M:%SZ"),
                                      "memo_type": "hash", "memo": memo})
             return T()
         def operations(self):
@@ -438,3 +446,124 @@ def test_horizon_rejects_extra_payment_and_wrong_source(tmp_path, monkeypatch):
                            receipts_dir=tmp_path, check_chain=True)
         assert v.ok is ok, (source, ops, v.detail)
         assert v.checks["payment_matches"] is ok
+
+
+# ------------------------------------------------ deep audit round 2
+def _fake_horizon(monkeypatch, r, *, ledger_ts, ops=None, source=None):
+    import agent_receipt
+    import base64 as b64
+    from datetime import datetime, timezone
+    memo = b64.b64encode(bytes.fromhex(r.work_hash)).decode()
+    if ops is None:
+        ops = [{"type": "payment", "from": r.payer, "to": r.recipient,
+                "amount": "1.5000000", "asset_type": "native"}]
+
+    class FakeCall:
+        def __init__(self, value): self.value = value
+        def call(self): return self.value
+    class FakeServer:
+        def transactions(self):
+            class T:
+                def transaction(self, h):
+                    return FakeCall({
+                        "successful": True,
+                        "source_account": source or r.payer,
+                        "created_at": datetime.fromtimestamp(
+                            ledger_ts, timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"),
+                        "memo_type": "hash", "memo": memo})
+            return T()
+        def operations(self):
+            class O:
+                def for_transaction(self, h):
+                    return FakeCall({"_embedded": {"records": ops}})
+            return O()
+    monkeypatch.setattr(agent_receipt, "_server", lambda url: FakeServer())
+
+
+def test_verify_rejects_backdated_created_at(tmp_path, monkeypatch):
+    # Receipt claims payment before expiry; ledger says it landed after.
+    expiry = int(time.time()) - 3600
+    policy = Policy(owner=OWNER.public_key, policy_id="p-exp",
+                    valid_until=expiry, agents={
+        "research-agent": AgentPolicy(max_per_tx_xlm="5.0",
+                                      daily_cap_xlm="12.0",
+                                      allowed_recipients=[AGENT_WALLET])
+    }).sign(OWNER.secret)
+    r = make_receipt(policy, tmp_path, created_at=expiry - 60)
+    _fake_horizon(monkeypatch, r, ledger_ts=expiry + 3600)
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=True)
+    assert not v.ok
+    assert v.checks["timestamp_matches_ledger"] is False
+    assert v.checks["policy_not_expired"] is False  # ledger time governs
+    # Within tolerance of ledger time: passes.
+    r2 = make_receipt(make_policy(), tmp_path, task_id="t2")
+    _fake_horizon(monkeypatch, r2, ledger_ts=r2.created_at + 120)
+    v2 = verify_receipt(r2, expected_owner=OWNER.public_key,
+                        receipts_dir=tmp_path, check_chain=True)
+    assert v2.ok and v2.checks["timestamp_matches_ledger"] is True
+
+
+def test_verify_invalid_amount_fails_not_crashes(tmp_path):
+    r = make_receipt(make_policy(), tmp_path)
+    for bad in ["NaN", "-1", "0", "Infinity", "garbage", "1e999999"]:
+        v = verify_receipt(Receipt(**{**asdict(r), "amount_xlm": bad}),
+                           expected_owner=OWNER.public_key,
+                           receipts_dir=tmp_path, check_chain=False)
+        assert not v.ok and v.checks["within_signed_cap"] is False, bad
+    with pytest.raises(ValueError):
+        normalize_amount("1e999999")
+
+
+def test_enforce_rejects_wrong_policy_version(tmp_path):
+    policy = make_policy()
+    policy.version = 99
+    policy.sign(OWNER.secret)  # valid signature, wrong version
+    with pytest.raises(ValueError, match="policy version"):
+        enforce_policy(policy, agent="research-agent", task_id="t1",
+                       recipient=AGENT_WALLET, amount_xlm="1",
+                       receipts_dir=tmp_path)
+
+
+def test_verify_rejects_smuggled_non_payment_op(tmp_path, monkeypatch):
+    r = make_receipt(make_policy(), tmp_path)
+    good = {"type": "payment", "from": r.payer, "to": r.recipient,
+            "amount": "1.5000000", "asset_type": "native"}
+    for extra in [{"type": "path_payment_strict_send"},
+                  {"type": "account_merge", "account": r.payer}]:
+        _fake_horizon(monkeypatch, r, ledger_ts=r.created_at,
+                      ops=[good, extra])
+        v = verify_receipt(r, expected_owner=OWNER.public_key,
+                           receipts_dir=tmp_path, check_chain=True)
+        assert not v.ok and v.checks["payment_matches"] is False, extra
+
+
+def test_verify_network_and_expiry_warnings(tmp_path):
+    r = make_receipt(make_policy(), tmp_path)  # valid_until=0 policy
+    v = verify_receipt(r, expected_owner=OWNER.public_key,
+                       receipts_dir=tmp_path, check_chain=False)
+    assert v.checks["network_matches"] is True
+    assert v.checks["policy_expiry_set"] is False
+    assert "no expiry" in v.detail and v.ok  # warning, not failure
+    assert v.checks["timestamp_matches_ledger"] is None  # SKIP offline
+    bad = Receipt(**{**asdict(r), "network": "public"})
+    v2 = verify_receipt(bad, expected_owner=OWNER.public_key,
+                        receipts_dir=tmp_path, check_chain=False)
+    assert not v2.ok and v2.checks["network_matches"] is False
+
+
+def test_scan_warns_on_corrupt_and_spent_filters_owner(tmp_path, capsys):
+    import agent_receipt
+    policy = make_policy()
+    make_receipt(policy, tmp_path, task_id="t1", amount="5.0",
+                 tx_hash="aa" * 32)
+    (tmp_path / "corrupt.json").write_text("{not json")
+    receipts = agent_receipt._scan_receipts(tmp_path)
+    assert len(receipts) == 1
+    assert "corrupt.json" in capsys.readouterr().err
+    day = agent_receipt._utc_day(receipts[0].created_at)
+    assert agent_receipt.spent_on_day(
+        receipts, "research-agent", day, owner=policy.owner) == 5
+    assert agent_receipt.spent_on_day(
+        receipts, "research-agent", day, owner=ROGUE_WALLET) == 0

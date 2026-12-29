@@ -37,6 +37,7 @@ pub enum Error {
     RecipientNotAllowed = 7,
     EmptyAllowlist = 8,
     WorkHashAlreadyUsed = 9,
+    RecipientIsContract = 10,
 }
 
 #[contracttype]
@@ -114,6 +115,11 @@ impl SpendingCap {
         if allowed_recipients.is_empty() {
             return Err(Error::EmptyAllowlist);
         }
+        // Paying the contract itself would burn daily cap, mark the work
+        // hash used, and emit a fake Spend with no value leaving.
+        if allowed_recipients.contains(&env.current_contract_address()) {
+            return Err(Error::RecipientIsContract);
+        }
         let config = Config {
             owner,
             agent,
@@ -150,6 +156,9 @@ impl SpendingCap {
         }
         if amount > config.max_per_tx {
             return Err(Error::ExceedsPerTxCap);
+        }
+        if recipient == env.current_contract_address() {
+            return Err(Error::RecipientIsContract);
         }
         if !config.allowed_recipients.contains(&recipient) {
             return Err(Error::RecipientNotAllowed);
@@ -258,6 +267,9 @@ impl SpendingCap {
     pub fn add_recipient(env: Env, recipient: Address) -> Result<(), Error> {
         let mut config = Self::load(&env)?;
         config.owner.require_auth();
+        if recipient == env.current_contract_address() {
+            return Err(Error::RecipientIsContract);
+        }
         if !config.allowed_recipients.contains(&recipient) {
             config.allowed_recipients.push_back(recipient);
             env.storage().instance().set(&DataKey::Config, &config);
@@ -389,6 +401,33 @@ mod test {
         // Invalid withdraw amount rejected.
         assert_eq!(client.try_withdraw(&0), Err(Ok(Error::InvalidAmount)));
     }
+    #[test]
+    fn contract_itself_cannot_be_recipient() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let token = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let id = env.register(SpendingCap, ());
+        let client = SpendingCapClient::new(&env, &id);
+        // init with the contract in its own allowlist: rejected.
+        assert_eq!(
+            client.try_init(&owner, &agent, &token, &15_000_000,
+                            &50_000_000, &vec![&env, id.clone()]),
+            Err(Ok(Error::RecipientIsContract))
+        );
+        client.init(&owner, &agent, &token, &15_000_000, &50_000_000,
+                    &vec![&env, recipient.clone()]);
+        assert_eq!(client.try_add_recipient(&id),
+                   Err(Ok(Error::RecipientIsContract)));
+        let hash = BytesN::from_array(&env, &[5u8; 32]);
+        assert_eq!(
+            client.try_authorize_and_pay(&id, &10_000_000, &hash),
+            Err(Ok(Error::RecipientIsContract))
+        );
+    }
+
     #[test]
     fn remaining_today_saturates_when_cap_lowered_below_spent() {
         let env = Env::default();

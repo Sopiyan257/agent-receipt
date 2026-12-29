@@ -40,6 +40,9 @@ HORIZON_TESTNET = "https://horizon-testnet.stellar.org"
 FRIENDBOT = "https://friendbot.stellar.org"
 RECEIPTS_DIR = Path(os.environ.get("AGENT_RECEIPT_DIR", "receipts"))
 VERSION = 2
+# Max |receipt.created_at - Horizon ledger time| before verification
+# rejects the receipt as backdated (clock-skew allowance, seconds).
+TIMESTAMP_TOLERANCE_SECONDS = 600
 
 
 def canonical_json(obj) -> bytes:
@@ -59,6 +62,10 @@ def _parse_amount(value: str) -> Decimal:
         raise ValueError(f"invalid amount: {value!r}")
     if not amount.is_finite():
         raise ValueError(f"amount must be finite: {value!r}")
+    # Bound magnitude/exponent before any format(..., "f") expansion:
+    # "1e999999" from an untrusted bundle must not allocate a huge string.
+    if len(str(value)) > 50 or abs(amount.adjusted()) > 30:
+        raise ValueError(f"amount magnitude out of range: {value!r}")
     if amount.normalize().as_tuple().exponent < -7:
         raise ValueError(f"amount has more than 7 decimal places: {value!r}")
     return amount
@@ -130,7 +137,7 @@ class Policy:
         try:
             Keypair.from_public_key(self.owner).verify(
                 canonical_json(self.unsigned_dict()),
-                base64.b64decode(self.signature))
+                base64.b64decode(self.signature, validate=True))
             return True
         except Exception:
             return False
@@ -234,7 +241,11 @@ class Receipt:
 
 
 def _scan_receipts(directory: Path) -> list[Receipt]:
-    """All parseable v2 receipts in a directory (legacy/foreign files skipped)."""
+    """All parseable v2 receipts in a directory.
+
+    Corrupt/foreign files are skipped for accounting but reported on
+    stderr: silently dropping one would understate replay/daily totals.
+    """
     out = []
     if directory and Path(directory).exists():
         for path in sorted(Path(directory).glob("*.json")):
@@ -242,7 +253,14 @@ def _scan_receipts(directory: Path) -> list[Receipt]:
                 r = Receipt.load(path)
                 if r.version == VERSION:
                     out.append(r)
-            except Exception:
+                else:
+                    print(f"warning: skipping {path}: unsupported receipt "
+                          f"version {r.version!r} (not counted in replay/"
+                          "daily-cap accounting)", file=sys.stderr)
+            except Exception as exc:
+                print(f"warning: skipping unreadable receipt {path}: {exc} "
+                      "(not counted in replay/daily-cap accounting)",
+                      file=sys.stderr)
                 continue
     return out
 
@@ -252,10 +270,24 @@ def _utc_day(ts: int) -> str:
 
 
 def spent_on_day(receipts: list[Receipt], agent: str, day: str,
-                 exclude_tx: str = "") -> Decimal:
-    return sum((Decimal(r.amount_xlm) for r in receipts
-                if r.agent == agent and _utc_day(r.created_at) == day
-                and r.tx_hash != exclude_tx), Decimal("0"))
+                 exclude_tx: str = "", owner: str | None = None) -> Decimal:
+    """Agent's total that UTC day; owner-filtered when the owner is known
+    so two owners sharing one receipts/ folder don't mix daily caps.
+    Unparseable amounts in foreign receipts are ignored here (they fail
+    their own verification) instead of crashing the accounting."""
+    total = Decimal("0")
+    for r in receipts:
+        if r.agent != agent or _utc_day(r.created_at) != day \
+                or r.tx_hash == exclude_tx \
+                or (owner is not None and r.owner != owner):
+            continue
+        try:
+            amt = Decimal(r.amount_xlm)
+        except Exception:
+            continue
+        if amt.is_finite() and amt > 0:
+            total += amt
+    return total
 
 
 def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
@@ -267,8 +299,15 @@ def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
     recipient not allowlisted, amount over per-tx cap, cumulative daily
     cap exceeded, or duplicate task_id (replay).
     """
+    if policy.version != VERSION:
+        raise ValueError(f"unsupported policy version {policy.version!r} "
+                         f"(this client speaks version {VERSION})")
     if not policy.verify_signature():
         raise ValueError("policy signature invalid (forged or unsigned policy)")
+    if not policy.valid_until:
+        print("warning: policy has no expiry (valid_until=0): it stays "
+              "valid until rotated; set valid_until to bound it",
+              file=sys.stderr)
     if policy.valid_until and (now if now is not None else int(time.time())) > policy.valid_until:
         raise ValueError(f"policy {policy.policy_id or '(unnamed)'} expired at "
                          f"{policy.valid_until} (valid_until); owner must re-sign")
@@ -286,7 +325,7 @@ def enforce_policy(policy: Policy, *, agent: str, task_id: str, recipient: str,
     if any(r.task_id == task_id for r in existing):
         raise ValueError(f"duplicate task_id {task_id!r}: already paid (replay rejected)")
     day = _utc_day(now if now is not None else int(time.time()))
-    already = spent_on_day(existing, agent, day)
+    already = spent_on_day(existing, agent, day, owner=policy.owner)
     if already + amount > Decimal(ap.daily_cap_xlm):
         raise ValueError(
             f"cumulative daily cap exceeded: {already} + {amount} XLM "
@@ -363,21 +402,26 @@ def pay_for_work(
             if attempt == 3:
                 raise
             time.sleep(3)
-    return Receipt(
+    receipt = Receipt(
         task_id=task_id, agent=agent, prompt=prompt, result=result,
         work_hash=digest, payer=payer.public_key, recipient=recipient,
         amount_xlm=amount_xlm, cap_xlm=cap, owner=policy.owner,
         policy=asdict(policy), tx_hash=response["hash"], network="testnet",
         created_at=now,
     )
+    # Record in the local ledger here, not just in CLI/decorator callers:
+    # a direct library call must not leave replay/daily accounting blind.
+    if receipts_dir:
+        receipt.save(receipts_dir)
+    return receipt
 
 
 @dataclass
 class Verification:
     ok: bool
     # True = PASS, False = FAIL, None = SKIP (not checked, e.g. no receipt
-    # history supplied). "owner_pinned" False is a warning, not a failure:
-    # verification still ran, but against the embedded owner only.
+    # history supplied). "owner_pinned"/"policy_expiry_set" False are
+    # warnings, not failures: verification still ran, just weaker.
     checks: dict[str, bool | None]
     detail: str = ""
 
@@ -413,6 +457,29 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
     """
     checks: dict[str, bool | None] = {}
     warnings: list[str] = []
+    # Fetch the ledger tx up front: expiry/daily-cap checks must use
+    # Horizon's ledger time, not payer-written receipt.created_at, or a
+    # payer could backdate created_at past valid_until / into yesterday.
+    tx = ops = None
+    ledger_ts: int | None = None
+    if check_chain:
+        server = _server(horizon_url)
+        try:
+            tx = server.transactions().transaction(receipt.tx_hash).call()
+            ops = _all_operations(server, receipt.tx_hash)
+        except Exception as exc:
+            checks["timestamp_matches_ledger"] = False
+            return Verification(False, checks, f"horizon lookup failed: {exc}")
+        try:
+            ledger_ts = int(datetime.fromisoformat(
+                str(tx["created_at"]).replace("Z", "+00:00")).timestamp())
+        except Exception:
+            ledger_ts = None
+    # Payment time for policy checks: ledger time when available.
+    payment_ts = ledger_ts if ledger_ts is not None else receipt.created_at
+    if check_chain and ledger_ts is None:
+        warnings.append("Horizon tx has no parseable created_at: expiry/"
+                        "daily-cap checks fell back to receipt.created_at")
     # 0. Format versions must be ones this verifier understands.
     checks["receipt_version_supported"] = receipt.version == VERSION
     # Pinning is what stops an attacker swapping in their own owner+policy
@@ -421,8 +488,13 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
     if expected_owner is None:
         warnings.append("owner NOT pinned (pass expected_owner/--owner): "
                         "policy checked against embedded owner only")
+    checks["network_matches"] = receipt.network == "testnet"
     # 1. Work payload still hashes to the claimed digest (tamper detection).
-    checks["hash_matches_work"] = receipt.recomputed_hash() == receipt.work_hash
+    try:
+        checks["hash_matches_work"] = \
+            receipt.recomputed_hash() == receipt.work_hash
+    except Exception:
+        checks["hash_matches_work"] = False  # e.g. unparseable amount
     # 2. Embedded policy carries a valid owner signature, owner matches the
     #    receipt, and (if pinned) the expected owner.
     try:
@@ -435,12 +507,24 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
         policy and policy.verify_signature() and policy.owner == receipt.owner
         and (expected_owner is None or policy.owner == expected_owner))
     # 3. Cap in the receipt is exactly the signed policy's cap, amount within.
+    #    valid_until=0 means "no expiry": allowed, but flagged, never silent.
+    checks["policy_expiry_set"] = bool(policy and policy.valid_until)
+    if policy and not policy.valid_until:
+        warnings.append("policy has no expiry (valid_until=0): valid until "
+                        "rotated; expiry check is vacuous")
     checks["policy_not_expired"] = bool(
         policy and (not policy.valid_until
-                    or receipt.created_at <= policy.valid_until))
+                    or payment_ts <= policy.valid_until))
+    # Amount/cap from an untrusted bundle: NaN/negative/zero/garbage must
+    # fail verification, never crash it or slip past "<= cap".
+    try:
+        amount = _amount(str(receipt.amount_xlm))
+        cap = _amount(str(receipt.cap_xlm))
+        signed_cap = _amount(ap.cap_for(receipt.task_id)) if ap else None
+    except Exception:
+        amount = cap = signed_cap = None
     checks["within_signed_cap"] = bool(
-        ap and Decimal(receipt.cap_xlm) == Decimal(ap.cap_for(receipt.task_id))
-        and Decimal(receipt.amount_xlm) <= Decimal(receipt.cap_xlm))
+        ap and amount is not None and cap == signed_cap and amount <= cap)
     # 4. Recipient is on the signed allowlist (empty = nobody, fail-closed,
     #    matching the Soroban contract's EmptyAllowlist).
     checks["recipient_allowlisted"] = bool(
@@ -458,41 +542,53 @@ def verify_receipt(receipt: Receipt, horizon_url: str = HORIZON_TESTNET,
         others = [r for r in _scan_receipts(receipts_dir)
                   if r.tx_hash != receipt.tx_hash]
         checks["task_id_unique"] = not any(r.task_id == receipt.task_id for r in others)
-        if ap:
-            total = spent_on_day(others, receipt.agent, _utc_day(receipt.created_at)) \
-                + Decimal(receipt.amount_xlm)
+        if ap and amount is not None:
+            total = spent_on_day(others, receipt.agent, _utc_day(payment_ts),
+                                 owner=receipt.owner) + amount
             checks["within_daily_cap"] = total <= Decimal(ap.daily_cap_xlm)
         else:
             checks["within_daily_cap"] = False
     if check_chain:
         # 6. On-chain tx carries the hash as memo-hash and pays as claimed.
-        server = _server(horizon_url)
-        try:
-            tx = server.transactions().transaction(receipt.tx_hash).call()
-            ops = _all_operations(server, receipt.tx_hash)
-        except Exception as exc:
-            return Verification(False, checks, f"horizon lookup failed: {exc}")
+        #    created_at is bound into the work hash, so it must also agree
+        #    with ledger time (small clock-skew tolerance): backdating the
+        #    receipt to dodge expiry/daily-cap fails here.
+        checks["timestamp_matches_ledger"] = bool(
+            ledger_ts is not None
+            and abs(receipt.created_at - ledger_ts)
+            <= TIMESTAMP_TOLERANCE_SECONDS)
         memo_hex = ""
         if tx.get("memo_type") == "hash" and tx.get("memo"):
             try:
-                memo_hex = base64.b64decode(tx["memo"]).hex()
+                memo_hex = base64.b64decode(tx["memo"], validate=True).hex()
             except Exception:
                 memo_hex = ""
         checks["tx_successful"] = tx.get("successful") is True
         checks["memo_hash_matches"] = memo_hex == receipt.work_hash
         payments = [op for op in ops if op.get("type") == "payment"]
-        # Exactly one payment op, from the claimed payer (tx source must
-        # also be the payer): an extra smuggled payment fails verification.
+        # Exactly one operation total, and it is the claimed payment from
+        # the claimed payer (tx source must also be the payer): a smuggled
+        # path_payment/account_merge/extra payment fails verification.
+        try:
+            op_amount = Decimal(str(payments[0].get("amount", "0"))) \
+                if len(payments) == 1 else None
+        except Exception:
+            op_amount = None
         checks["payment_matches"] = bool(
             checks["tx_successful"]
             and tx.get("source_account") == receipt.payer
-            and len(payments) == 1
+            and len(ops) == 1 and len(payments) == 1
             and payments[0].get("from") == receipt.payer
             and payments[0].get("to") == receipt.recipient
-            and Decimal(payments[0].get("amount", "0")) == Decimal(receipt.amount_xlm)
+            and amount is not None and op_amount == amount
             and payments[0].get("asset_type") == "native")
+    else:
+        checks["timestamp_matches_ledger"] = None
+        warnings.append("chain not checked (check_chain=False): receipt "
+                        "timestamp NOT cross-checked against ledger time")
     failed = [name for name, passed in checks.items()
-              if passed is False and name != "owner_pinned"]
+              if passed is False
+              and name not in ("owner_pinned", "policy_expiry_set")]
     ok = not failed
     detail_parts = []
     if failed:
@@ -522,9 +618,7 @@ def receipted_task(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
                 amount_xlm=amount_xlm, prompt=prompt, result=result,
                 agent=agent, task_id=task_id, policy=policy,
                 receipts_dir=receipts_dir)
-            if receipts_dir:
-                receipt.save(receipts_dir)
-            return result, receipt
+            return result, receipt  # pay_for_work already saved it
         return wrapper
     return decorator
 
@@ -532,7 +626,7 @@ def receipted_task(*, agent: str, task_id: str, recipient: str, amount_xlm: str,
 def _check_label(name: str, passed: bool | None) -> str:
     if passed is None:
         return "SKIP"
-    if name == "owner_pinned" and not passed:
+    if name in ("owner_pinned", "policy_expiry_set") and not passed:
         return "WARN"
     return "PASS" if passed else "FAIL"
 
@@ -567,7 +661,7 @@ def cmd_demo(_args: argparse.Namespace) -> int:
         payer_secret=payer.secret, recipient=agent_wallet.public_key,
         amount_xlm="1.5", prompt=prompt, result=result,
         agent="research-agent", task_id=f"demo-{int(time.time())}", policy=policy)
-    path = receipt.save()
+    path = RECEIPTS_DIR / f"{receipt.task_id}.json"  # saved by pay_for_work
     print(f"work hash  {receipt.work_hash}")
     print(f"tx hash    {receipt.tx_hash}")
     print(f"explorer   https://stellar.expert/explorer/testnet/tx/{receipt.tx_hash}")
@@ -656,7 +750,7 @@ def cmd_pay(args: argparse.Namespace) -> int:
         payer_secret=secret, recipient=args.recipient, amount_xlm=args.amount,
         prompt=args.prompt, result=args.result, agent=args.agent,
         task_id=args.task, policy=Policy.load(args.policy))
-    path = receipt.save()
+    path = RECEIPTS_DIR / f"{receipt.task_id}.json"  # saved by pay_for_work
     print(f"paid {receipt.amount_xlm} XLM  tx={receipt.tx_hash}  receipt={path}")
     return 0
 

@@ -99,7 +99,8 @@ stellar contract invoke --id <C...> --source-account agent --network testnet -- 
   and init should be done back-to-back by the owner. Current source
   requires `owner.require_auth()` in `init`, so only the named owner can
   initialize — **but the deployed v2 contract above predates that fix**
-  (and the `remaining_today` saturation + admin `extend_ttl` fixes);
+  (and the `remaining_today` saturation, admin `extend_ttl`, and
+  `RecipientIsContract` self-recipient guard fixes);
   redeploy from current source before production use. A `__constructor`
   would remove the window entirely.
 - No `remove_recipient`, `rotate_agent`, or `pause`: if the agent key
